@@ -105,8 +105,8 @@ worked example of steps 1-3 above, if you want to see it applied.
 | --- | --- |
 | `GET /api/live` | Liveness: `{ ok: true, uptimeSeconds }` whenever the process is serving HTTP. Checks nothing else — this is what the Docker `HEALTHCHECK` probes. |
 | `GET /api/health` | Readiness: `{ ok, configured, agentCount, routerReachable, routerCheckedAt, … }`. `ok` requires the env vars set, at least one agent model configured, *and* a real `GET /v1/models` probe of the router succeeding — it returns **503** when not ready. The probe is cached for `ROUTER_HEALTH_TTL_MS` (default 45s) and concurrent callers share one in-flight request, so polling costs at most one router call per TTL. Don't wire it to anything that restarts the app on a false: a down router is not fixed by a restart. Use `/api/live` for that. |
-| `GET /api/config` | `{ agentCount, configured, maxMessageChars, maxImagePromptChars }` for the UI. |
-| `POST /api/chat` | `{ "message": "…" }` → a `text/event-stream` of `status` / `agent` / `result` / `error` events. |
+| `GET /api/config` | `{ agentCount, configured, maxMessageChars, maxImagePromptChars, modes, codeLanguages }` for the UI. |
+| `POST /api/chat` | `{ "message": "…" }`, optionally `{ "mode": "code", "language": "python" }` → a `text/event-stream` of `status` / `agent` / `result` / `error` events. See [Code mode](#code-mode). |
 | `POST /api/image` | `{ "prompt": "…" }` → `{ ok, dataUrl, mimeType, bytes, model, latencyMs }`. Plain JSON, not SSE — see [Image generation](#image-generation). |
 
 `POST /api/chat` fails fast with a JSON error body rather than a 500 or a
@@ -118,6 +118,9 @@ hang:
 | 400 | `invalid_body` | body isn't a JSON object |
 | 400 | `invalid_message` | `message` missing or not a string |
 | 400 | `empty_message` | `message` is blank/whitespace |
+| 400 | `invalid_mode` | `mode` is neither `chat` nor `code` |
+| 400 | `unsupported_language` | `language` is not on the allowlist — the response lists `supportedLanguages` |
+| 400 | `language_requires_code_mode` | `language` sent without `mode: "code"` |
 | 413 | `message_too_long` | over `MAX_MESSAGE_CHARS` (default 4000) |
 | 413 | `body_too_large` | over `JSON_BODY_LIMIT` (default 64kb) |
 | 429 | `rate_limited` | over `RATE_LIMIT_MAX` runs per `RATE_LIMIT_WINDOW_MS` per IP (default 10/min) — response carries `Retry-After` |
@@ -316,6 +319,114 @@ keys, bearer tokens and URLs redacted there too.
 
 Each body also carries the internal `errorCode` so an operator can correlate
 with the server log without the message itself carrying upstream text.
+
+## Code mode
+
+`POST /api/chat` takes an optional `mode: "code"` and an optional `language`
+hint, which turns the council into a code writer:
+
+```bash
+curl -N localhost:4000/api/chat \
+  -H 'content-type: application/json' \
+  -d '{"message":"a CLI that word-counts a file","mode":"code","language":"python"}'
+```
+
+* `mode` — `"chat"` (default) or `"code"`. Anything else is a **400
+  `invalid_mode`**.
+* `language` — optional, and only valid alongside `mode: "code"`. It is
+  matched against an allowlist (`server/codeMode.js`, also served by
+  `GET /api/config` as `codeLanguages`) with common aliases resolved
+  (`py` → `python`, `c++` → `cpp`, `ts` → `typescript`, …). An unknown
+  language is a **400 `unsupported_language`**, never a silent fallback —
+  quietly ignoring the hint would hand back code in the wrong language with
+  no explanation. Omitting it lets the model pick and say which.
+
+Code mode does not add a parallel pipeline: it rides `runCouncil`'s existing
+`systemPrompt` / `extraContext` parameters with a code-specialised prompt
+(complete runnable files, fences tagged with the language, one fence per file
+annotated with its intended path, assumptions and dependencies stated, no
+`...` or TODO bodies).
+
+The winning answer is then parsed by `server/codeBlocks.js` — a DOM-free
+fence parser — and the final `result` event gains a `code` field:
+
+```jsonc
+{
+  "type": "result",
+  "result": {
+    "ok": true,
+    "winner": { "...": "the raw answer, unchanged" },
+    "code": {
+      "mode": "code",
+      "requestedLanguage": "python",
+      "prose": "assumptions and dependencies, fences removed",
+      "executed": false,
+      "blocks": [
+        {
+          "index": 0,
+          "language": "python",     // canonical id, or null if untagged/unknown
+          "rawLanguage": "py",      // whatever the fence actually said
+          "path": "app/main.py",    // from the fence info string, a "File:" line, or a leading comment
+          "fileName": "app/main.py",// de-duplicated, traversal-stripped, safe for a download or zip entry
+          "code": "…",
+          "unterminated": false     // true when the answer ran out mid-fence
+        }
+      ]
+    }
+  }
+}
+```
+
+Paths are sanitised: absolute roots, `..` segments, drive letters and
+control characters are stripped before anything becomes a filename.
+
+### It writes code. It does not run it.
+
+**Hard scope boundary: nothing in this app executes, compiles, lints or
+otherwise runs model-generated code.** There is no sandbox, no REPL, no
+"run this" button, and no server-side interpreter — running text produced by
+28 arbitrary models inside this container would be a container-escape risk
+the app has no isolation for. Code mode writes files, scores them, renders
+them, and lets you copy or download them. Running them is your call, on your
+machine. `result.code.executed` is always `false` and exists to say so on the
+wire.
+
+### Scoring in code mode
+
+Code mode swaps in a different criteria set (`buildCodeCriteria` in
+`server/scoring.js`). The default chat criteria are untouched — `scoreAndRank`
+takes an optional third argument and behaves exactly as before without it.
+
+| Criterion | Weight | What it looks at |
+| --- | --- | --- |
+| `hasCode` | 0.24 | A fenced block exists and is of a useful size, rather than a description of code |
+| `noPlaceholders` | 0.18 | No `...` bodies, `TODO`/`FIXME`, bare `pass`, or "rest of the implementation omitted" |
+| `languageMatch` | 0.16 | Fences are tagged, and tagged with the requested language |
+| `syntacticBalance` | 0.16 | Brackets, braces and quotes count out (catches truncated answers) |
+| `relevance` | 0.14 | Same keyword-overlap check the chat criteria use |
+| `imports` | 0.12 | Imports/includes consistent with the language (`import`, `#include`, `use`, …) |
+
+**These are text heuristics, not compilation.** Nothing parses, type-checks
+or executes the answer. `syntacticBalance` at 100 means "the brackets count
+out", not "this compiles". `noPlaceholders` at 100 means "no obvious stub
+markers", not "the logic is complete and correct". They exist to rank 28
+candidate answers against each other; they are not a correctness check, and
+you still have to read the code.
+
+### Frontend
+
+The composer has a **Code mode** toggle and a language picker (populated from
+`GET /api/config`). Returned blocks render one card per file with syntax
+highlighting, a per-block **Copy**, a per-file **Download**, and a
+**Download all (.zip)** once there is more than one file.
+
+Highlighting is [Prism](https://prismjs.com/), vendored into
+`public/vendor/prism/` by `npm run vendor:prism` and served from this app —
+not a CDN, because the deploy may sit behind an egress policy and a CDN
+`<script>` is a third party executing in the user's browser. The zip is
+written by a hand-rolled STORE-method (uncompressed) writer in
+`public/codeview.js`: no dependency, no native binary, and a handful of small
+text files does not need deflate.
 
 ## Tests
 

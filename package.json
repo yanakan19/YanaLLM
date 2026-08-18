@@ -10,6 +10,7 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "generate-agents": "node scripts/generate-agents.mjs",
+    "vendor:prism": "node scripts/vendor-prism.mjs",
     "test": "node scripts/generate-agents.mjs --self-test && vitest run",
     "test:unit": "vitest run",
     "test:watch": "vitest"
@@ -22,6 +23,7 @@
     "express": "^4.19.2"
   },
   "devDependencies": {
+    "prismjs": "^1.30.0",
     "vitest": "^4.1.10"
   }
 }

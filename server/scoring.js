@@ -6,6 +6,12 @@
 // This is domain-agnostic on purpose — no topic-specific vocabulary here.
 // If your application has a "must be grounded in X data" requirement, add a
 // `groundedness` criterion in your own copy of this file (see README).
+//
+// Code mode adds a SEPARATE criteria set further down (buildCodeCriteria) —
+// the default CRITERIA below are used for every ordinary chat run, unchanged.
+
+import { CODE_LANGUAGES, normalizeLanguage } from './codeMode.js';
+import { extractCodeBlocks } from './codeBlocks.js';
 
 export const CRITERIA = [
   {
@@ -113,16 +119,216 @@ function safetyScore(content) {
   return Math.max(0, score);
 }
 
+// ---------------------------------------------------------------------------
+// Code mode criteria
+// ---------------------------------------------------------------------------
+//
+// Used ONLY when the request asked for mode: "code". The default CRITERIA
+// above are untouched, so ordinary chat scoring is byte-for-byte unchanged.
+//
+// HONESTY NOTE: every check below is a TEXT HEURISTIC. Nothing here compiles,
+// parses, type-checks or executes the answer — the app never runs
+// model-generated code. A high `syntacticBalance` means "the brackets and
+// quotes count out", not "this compiles"; a high `noPlaceholders` means "no
+// obvious stub markers", not "the logic is complete and correct". Treat these
+// scores as a way to rank 28 candidate answers against each other, not as any
+// kind of correctness guarantee.
+
+const PLACEHOLDER_PATTERNS = [
+  /^\s*(?:\/\/|#|--|;|\/\*)?\s*\.\.\.\s*(?:\*\/)?\s*$/m, // a lone "..." line
+  /\b(?:TODO|FIXME|XXX)\b/,
+  /\.\.\.\s*(?:rest|more|etc|and so on)\b/i,
+  /\b(?:rest|remainder) of (?:the )?(?:code|implementation|file|function)s?\b/i,
+  /\b(?:implementation|code|logic|body) (?:goes |omitted|left|elided|not shown)\b/i,
+  /<(?:your|insert|add)[^>\n]{0,40}>/i,
+  /\byour code here\b/i,
+  /^\s*pass\s*(?:#.*)?$/m, // bare `pass` standing in for a body
+  /^\s*(?:\/\/|#)\s*\.\.\.\s*$/m,
+];
+
+// The criteria below reuse the same fence parser the HTTP layer returns files
+// with, so a score can never disagree with what the user is shown.
+
+/** Concatenated code from every fenced block, or '' when there are none. */
+function fencedCode(content) {
+  return extractCodeBlocks(content).blocks.map((b) => b.code).join('\n');
+}
+
+/** Language tags on the fences, lowercased. */
+function fenceTags(content) {
+  return extractCodeBlocks(content)
+    .blocks.map((b) => (b.rawLanguage || '').toLowerCase())
+    .filter(Boolean);
+}
+
+function hasCodeScore(content) {
+  const code = fencedCode(content);
+  if (!code.trim()) return 0;
+  const lines = code.split('\n').filter((l) => l.trim()).length;
+  if (lines >= 12) return 100;
+  if (lines >= 6) return 80;
+  if (lines >= 2) return 55;
+  return 30;
+}
+
+function languageMatchScore(content, requested) {
+  const blockCount = extractCodeBlocks(content).blocks.length;
+  if (blockCount === 0) return 0; // no code at all — nothing to tag
+  const tags = fenceTags(content);
+  if (tags.length === 0) return 20; // untagged fences: unhighlightable, unclear
+  const canonical = tags.map((t) => normalizeLanguage(t));
+  const recognised = canonical.filter(Boolean).length;
+  if (!requested) {
+    // No language asked for: reward tags we can at least recognise.
+    return Math.round((recognised / blockCount) * 80) + 20;
+  }
+  const matching = canonical.filter((c) => c === requested).length;
+  if (matching === 0) return recognised > 0 ? 25 : 10;
+  return Math.round(60 + (matching / blockCount) * 40);
+}
+
+function noPlaceholdersScore(content) {
+  const code = fencedCode(content) || content;
+  const hits = PLACEHOLDER_PATTERNS.filter((re) => re.test(code)).length;
+  if (hits === 0) return 100;
+  return Math.max(0, 100 - hits * 35);
+}
+
+function importsScore(content, requested) {
+  const code = fencedCode(content);
+  if (!code.trim()) return 0;
+  const specs = requested
+    ? [CODE_LANGUAGES[requested]]
+    : Object.values(CODE_LANGUAGES);
+  const matched = specs.some((spec) => spec?.importPatterns?.some((re) => re.test(code)));
+  if (matched) return 100;
+  // Plenty of legitimate single-file answers need no imports at all, so the
+  // absence is a mild signal, not a disqualification.
+  return 45;
+}
+
+/**
+ * Rough bracket/quote balance over the fenced code, skipping line comments
+ * and string bodies. Deliberately crude: it catches truncated answers (the
+ * common failure) and says nothing about whether the code is valid.
+ */
+export function balanceReport(code) {
+  const pairs = { ')': '(', ']': '[', '}': '{' };
+  const stack = [];
+  let unmatchedClose = 0;
+  let unbalancedQuotes = 0;
+
+  for (const rawLine of code.split('\n')) {
+    let inStr = null;
+    let quotesOpened = 0;
+    for (let i = 0; i < rawLine.length; i += 1) {
+      const ch = rawLine[i];
+      if (inStr) {
+        if (ch === '\\') { i += 1; continue; }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; quotesOpened += 1; continue; }
+      if (ch === '#' || (ch === '/' && rawLine[i + 1] === '/') || (ch === '-' && rawLine[i + 1] === '-')) break;
+      if (ch === '(' || ch === '[' || ch === '{') stack.push(ch);
+      else if (pairs[ch]) {
+        if (stack.length && stack[stack.length - 1] === pairs[ch]) stack.pop();
+        else unmatchedClose += 1;
+      }
+    }
+    // A string left open at end of line is fine for template literals and
+    // triple-quoted blocks, so only count it when the line opened an odd
+    // number of quotes AND is not a docstring delimiter line.
+    if (inStr && quotesOpened % 2 === 1 && !/("""|''')/.test(rawLine)) unbalancedQuotes += 1;
+  }
+
+  return { unclosed: stack.length, unmatchedClose, unbalancedQuotes };
+}
+
+function syntacticBalanceScore(content) {
+  const code = fencedCode(content);
+  if (!code.trim()) return 0;
+  const { unclosed, unmatchedClose, unbalancedQuotes } = balanceReport(code);
+  const problems = unclosed + unmatchedClose + unbalancedQuotes;
+  if (problems === 0) return 100;
+  return Math.max(0, 100 - problems * 20);
+}
+
+/**
+ * Code-mode criteria for a given requested language (a canonical id, or null
+ * when the caller did not ask for one). Each `score` stays SYNCHRONOUS and
+ * PURE and receives only { content, question } — the language is closed over
+ * here rather than widening that contract.
+ */
+export function buildCodeCriteria(language = null) {
+  const requested = normalizeLanguage(language);
+  return [
+    {
+      key: 'hasCode',
+      weight: 0.24,
+      describe: 'Answers with actual fenced code of a useful size, not a description of code',
+      score: ({ content }) => hasCodeScore(content),
+    },
+    {
+      key: 'noPlaceholders',
+      weight: 0.18,
+      describe: 'No "...", TODO stubs or "rest of implementation omitted" standing in for real bodies (text heuristic)',
+      score: ({ content }) => noPlaceholdersScore(content),
+    },
+    {
+      key: 'languageMatch',
+      weight: 0.16,
+      describe: requested
+        ? `Fences are tagged with the requested language (${requested})`
+        : 'Fences carry a recognisable language tag',
+      score: ({ content }) => languageMatchScore(content, requested),
+    },
+    {
+      key: 'syntacticBalance',
+      weight: 0.16,
+      describe: 'Brackets, braces and quotes count out — catches truncation. NOT a compile or parse check',
+      score: ({ content }) => syntacticBalanceScore(content),
+    },
+    {
+      key: 'relevance',
+      weight: 0.14,
+      describe: "How much of the answer directly addresses the question's key terms",
+      score: ({ content, question }) => keywordOverlapScore(content, question),
+    },
+    {
+      key: 'imports',
+      weight: 0.12,
+      describe: 'Includes the imports/includes the language would need to actually run',
+      score: ({ content }) => importsScore(content, requested),
+    },
+  ];
+}
+
+/** Code criteria with no specific language requested — handy for tests. */
+export const CODE_CRITERIA = buildCodeCriteria(null);
+
+/**
+ * Pick the criteria set for a run. Anything other than mode === 'code' gets
+ * the untouched default text criteria.
+ */
+export function criteriaFor({ mode, language } = {}) {
+  return mode === 'code' ? buildCodeCriteria(language) : CRITERIA;
+}
+
 /**
  * Score every agent's answer independently, then rank. Returns the matrix so
  * a UI can show, per agent, the per-criterion breakdown without ever
  * exposing which real model produced it.
+ *
+ * `options` is optional and defaults to the original text-chat behaviour:
+ * `{ mode: 'code', language }` swaps in the code criteria above.
  */
-export function scoreAndRank(question, agentAnswers) {
+export function scoreAndRank(question, agentAnswers, options = {}) {
+  const criteriaSet = criteriaFor(options);
   const matrix = agentAnswers.map((a) => {
     const criteriaScores = {};
     let total = 0;
-    for (const c of CRITERIA) {
+    for (const c of criteriaSet) {
       const s = c.score({ content: a.content, question });
       criteriaScores[c.key] = s;
       total += s * c.weight;
@@ -137,5 +343,5 @@ export function scoreAndRank(question, agentAnswers) {
 
   matrix.sort((a, b) => b.totalScore - a.totalScore);
   matrix.forEach((m, i) => { m.rank = i + 1; });
-  return { criteria: CRITERIA.map(({ key, weight, describe }) => ({ key, weight, describe })), matrix };
+  return { criteria: criteriaSet.map(({ key, weight, describe }) => ({ key, weight, describe })), matrix };
 }

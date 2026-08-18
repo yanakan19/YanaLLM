@@ -3,6 +3,10 @@ const composer = document.getElementById('composer');
 const input = document.getElementById('input');
 const sendButton = composer.querySelector('button[type="submit"]');
 const modeButtons = [...document.querySelectorAll('.mode')];
+const codeModeToggle = document.getElementById('code-mode');
+const codeLanguageSelect = document.getElementById('code-language');
+const codeRow = document.querySelector('.code-controls');
+
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -20,9 +24,21 @@ function setMode(next) {
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', String(on));
   }
-  input.placeholder = PLACEHOLDERS[next];
+  // MERGE NOTE: two independent mode systems land on the same input — the
+  // Council/Image switch (feat/imagegen) and the Code-mode checkbox
+  // (feat/code). setMode is the single writer for placeholder/maxLength so
+  // they cannot clobber each other; code mode only exists inside Council mode,
+  // so its row is hidden (and its flag ignored) while Image mode is selected.
+  const codeOn = next === 'chat' && codeModeToggle?.checked;
+  input.placeholder = codeOn ? 'Describe the code you need…' : PLACEHOLDERS[next];
   input.maxLength = maxChars[next];
+  if (codeRow) codeRow.hidden = next !== 'chat';
+  if (codeLanguageSelect) codeLanguageSelect.disabled = !codeOn;
 }
+
+// The language picker is meaningless outside code mode, and the server rejects
+// `language` without `mode: "code"` — so it stays in lockstep via setMode.
+codeModeToggle?.addEventListener('change', () => setMode(mode));
 
 for (const b of modeButtons) {
   b.addEventListener('click', () => {
@@ -196,7 +212,12 @@ async function runChat(message) {
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({
+      message,
+      ...(mode === 'chat' && codeModeToggle?.checked
+        ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
+        : {}),
+    }),
   });
 
   if (!res.ok || !res.body) {
@@ -247,7 +268,16 @@ async function runChat(message) {
         addMessage(`Council failed: ${evt.result.error}`, 'bot');
         return;
       }
-      addMessage(evt.result.winner.content, 'bot');
+      // Code mode: the server attaches a parsed { prose, blocks } payload to
+      // the result, so render files instead of one wall of markdown.
+      if (evt.result.code && window.CouncilCode) {
+        const el = addMessage('', 'bot');
+        el.classList.add('code-result');
+        window.CouncilCode.renderCodeResult(el, evt.result.code);
+        thread.scrollTop = thread.scrollHeight;
+      } else {
+        addMessage(evt.result.winner.content, 'bot');
+      }
       addRanking(evt.result);
     } else if (evt.type === 'error') {
       splash.querySelector('.txt').textContent = `Error: ${evt.message}`;
@@ -272,6 +302,15 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
   if (cfg.maxMessageChars) maxChars.chat = cfg.maxMessageChars;
   if (cfg.maxImagePromptChars) maxChars.image = cfg.maxImagePromptChars;
   setMode(mode); // re-apply so the input picks up the server's real cap
+  if (Array.isArray(cfg.codeLanguages) && codeLanguageSelect) {
+    window.CouncilCode?.setLanguageCatalog(cfg.codeLanguages);
+    for (const lang of cfg.codeLanguages) {
+      const opt = document.createElement('option');
+      opt.value = lang.id;
+      opt.textContent = lang.label;
+      codeLanguageSelect.appendChild(opt);
+    }
+  }
 }).catch(() => {});
 
 setMode('chat');
