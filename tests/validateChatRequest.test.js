@@ -8,6 +8,23 @@ describe('validateChatRequest', () => {
     expect(validateChatRequest({ message: '  hello  ' })).toEqual({ message: 'hello' });
   });
 
+  // ABSENT-KEY convention: no `web: false` on a request that never mentioned
+  // web. An explicitly-supplied `web: false` IS echoed back — the caller sent
+  // it. Downstream reads `validated.web === true`.
+  it('leaves web absent unless supplied, and echoes an explicit boolean', () => {
+    expect(validateChatRequest({ message: 'hi' })).toEqual({ message: 'hi' });
+    expect(validateChatRequest({ message: 'hi', web: true })).toEqual({ message: 'hi', web: true });
+    expect(validateChatRequest({ message: 'hi', web: false })).toEqual({ message: 'hi', web: false });
+  });
+
+  it('rejects a non-boolean web flag rather than coercing it', () => {
+    for (const web of ['true', 1, 0, null, {}, []]) {
+      const e = err({ message: 'hi', web });
+      expect(e.status).toBe(400);
+      expect(e.body.error).toBe('invalid_web');
+    }
+  });
+
   it('rejects non-object bodies', () => {
     for (const body of [null, undefined, 'str', 42, [1, 2]]) {
       expect(err(body)?.status).toBe(400);

@@ -32,6 +32,7 @@ import {
 import { createUploadStore, UPLOAD_TTL_MS } from './uploadStore.js';
 import { extractText, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from './fileExtract.js';
 import { buildAttachmentContext, MAX_ATTACHMENT_PROMPT_CHARS } from './promptAttachments.js';
+import { gatherWebContext, extractUrls, resolveSearchProvider, WEB_ACCESS_ENABLED } from './webRetrieval.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -286,6 +287,10 @@ app.get(
       maxUploadFiles: MAX_UPLOAD_FILES,
       uploadTtlMs: UPLOAD_TTL_MS,
       allowedExtensions: ALLOWED_EXTENSIONS,
+      // Lets the UI decide whether to render the web toggle at all, and to
+      // say honestly which search provider is behind it.
+      webEnabled: WEB_ACCESS_ENABLED,
+      webSearchProvider: WEB_ACCESS_ENABLED ? resolveSearchProvider().provider : 'none',
     });
   }),
 );
@@ -410,7 +415,6 @@ app.delete('/api/uploads/:id', (req, res) => {
   res.status(204).end();
 });
 
-/**
 /**
  * Validates an /api/chat body. Returns `{ message, ...optional }`, or
  * `{ error: { status, body } }` describing the 4xx to send — kept pure so it
@@ -551,6 +555,18 @@ export function validateChatRequest(body) {
     };
   }
 
+  // --- web access ----------------------------------------------------------
+  // MERGE NOTE: adapted from feat/web, which returned `web: false` on every
+  // request. Under the absent-key convention the key appears only when the
+  // caller supplied it; downstream reads `validated.web === true`. An explicit
+  // `web: false` is still echoed back, because the caller did supply it.
+  const { web } = body;
+  if (web !== undefined && typeof web !== 'boolean') {
+    return {
+      error: { status: 400, body: { error: 'invalid_web', message: 'web must be a boolean when present.' } },
+    };
+  }
+
   // --- assemble (absent-key: only supplied/activated fields appear) --------
   return {
     // An image with no text is a legitimate question; substitute a prompt so
@@ -559,6 +575,7 @@ export function validateChatRequest(body) {
     ...(mode === 'code' ? { mode, language } : {}),
     ...(images.length > 0 ? { images } : {}),
     ...(uploadIds.length > 0 ? { uploadIds } : {}),
+    ...(web === undefined ? {} : { web }),
   };
 }
 
@@ -646,11 +663,22 @@ app.post(
       }
       attachedFiles.push(entry);
     }
+    // Two ways into web retrieval: the explicit `web: true` flag, or a bare
+    // http(s) URL typed into the message. A pasted URL alone reads those pages
+    // only and never spends a search — the user already said what to read.
+    // Decided here, before the budget split, because which sources are active
+    // determines each one's share.
+    const typedUrls = extractUrls(validated.message);
+    const wantsWeb = WEB_ACCESS_ENABLED && (validated.web === true || typedUrls.length > 0);
+
     // Decide each context source's share of the SHARED budget before any of
     // them builds anything, so a source truncates its own text with its own
     // marker rather than being cut blind by assembleCouncilContext later. Each
     // source's own cap still applies as a ceiling — this can only shrink it.
-    const contextShares = allocateContextBudget([attachedFiles.length > 0 && 'attachments']);
+    const contextShares = allocateContextBudget([
+      attachedFiles.length > 0 && 'attachments',
+      wantsWeb && 'web',
+    ]);
     const attachments = buildAttachmentContext(attachedFiles, {
       budgetChars: Math.min(MAX_ATTACHMENT_PROMPT_CHARS, contextShares.attachments ?? MAX_ATTACHMENT_PROMPT_CHARS),
     });
@@ -706,6 +734,34 @@ app.post(
 
       const isCode = validated.mode === 'code';
 
+      // ---- Pre-council retrieval -------------------------------------
+      // Runs ONCE, before the fan-out, and its output rides along as
+      // extraContext on that single round. Anything fetched here is paid
+      // for by every agent, so it is budgeted hard — both in webRetrieval.js
+      // and by the share allocated above.
+      let webContext = null;
+      if (validated.web === true && !WEB_ACCESS_ENABLED) {
+        send({ type: 'status', message: 'Web access is disabled on this server — answering without it.' });
+      } else if (wantsWeb) {
+        webContext = await gatherWebContext({
+          message: validated.message,
+          // Flag off + URL present => the user pasted a link, not a request
+          // to go searching.
+          explicitUrlsOnly: validated.web !== true && typedUrls.length > 0,
+          ...(contextShares.web ? { contextMaxChars: contextShares.web } : {}),
+          onStatus: (message) => send({ type: 'status', message }),
+        });
+        // Pre-status provenance event — see the SSE EVENT TAXONOMY note above.
+        send({
+          type: 'sources',
+          ok: webContext.ok,
+          searchStatus: webContext.searchStatus,
+          sources: webContext.sources,
+          ...(webContext.failedSources?.length ? { failedSources: webContext.failedSources } : {}),
+          ...(webContext.truncated ? { truncated: true } : {}),
+        });
+      }
+
       // Every feature that wants to influence the prompt CONTRIBUTES here
       // instead of spreading its own systemPrompt/extraContext into the call —
       // otherwise a request that is code mode AND has attachments AND used the
@@ -718,6 +774,11 @@ app.post(
           extraContext: buildCodeContext(validated.language),
         },
         attachments.context && { source: 'attachments', extraContext: attachments.context },
+        webContext?.ok && {
+          source: 'web',
+          systemPrompt: webContext.systemPrompt,
+          extraContext: webContext.extraContext,
+        },
       ]);
 
       const result = await runCouncil({
