@@ -6,7 +6,17 @@ import { readFile } from 'node:fs/promises';
 import { runCouncil } from './council.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
-import { probeRouter } from './freellmapiClient.js';
+import { probeRouter, listModels } from './freellmapiClient.js';
+import {
+  validateImages,
+  resolveVisionModels,
+  DEFAULT_IMAGE_PROMPT,
+  MAX_IMAGE_EDGE,
+  MAX_IMAGE_BYTES,
+  MAX_TOTAL_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  ALLOWED_IMAGE_MIME_TYPES,
+} from './vision.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 4000;
@@ -14,7 +24,11 @@ const PORT = Number(process.env.PORT) || 4000;
 // A council question fans out to every configured model, so an oversized
 // prompt is multiplied by ~28 upstream calls. Cap it well before that.
 const MAX_MESSAGE_CHARS = Number(process.env.MAX_MESSAGE_CHARS) || 4000;
-const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '64kb';
+// Big enough for MAX_TOTAL_IMAGE_BYTES of images once base64 has inflated them
+// ~33%, plus the prompt and JSON overhead — the per-image and total caps in
+// server/vision.js are the real limits, and they reject sooner with a message
+// that names the offending image. A text-only deploy can safely dial this back.
+const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '6mb';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 10;
 
@@ -172,14 +186,31 @@ app.get(
   '/api/config',
   asyncRoute(async (req, res) => {
     const models = await loadAgentModels();
-    res.json({ agentCount: models.length, configured: isConfigured(), maxMessageChars: MAX_MESSAGE_CHARS });
+    res.json({
+      agentCount: models.length,
+      configured: isConfigured(),
+      maxMessageChars: MAX_MESSAGE_CHARS,
+      // The browser downscales and rejects against these before uploading, so
+      // the caps live in one place and the UI never has to guess them.
+      vision: {
+        maxImageEdge: MAX_IMAGE_EDGE,
+        maxImageBytes: MAX_IMAGE_BYTES,
+        maxTotalImageBytes: MAX_TOTAL_IMAGE_BYTES,
+        maxImages: MAX_IMAGES_PER_MESSAGE,
+        acceptedTypes: ALLOWED_IMAGE_MIME_TYPES,
+      },
+    });
   }),
 );
 
 /**
- * Validates an /api/chat body. Returns either `{ message }` or
- * `{ error: { status, body } }` describing the 4xx to send — kept pure so
- * it is unit-testable without a live server.
+ * Validates an /api/chat body. Returns either `{ message }` — plus `images`
+ * when, and only when, the request carried any — or `{ error: { status, body } }`
+ * describing the 4xx to send. Kept pure so it is unit-testable without a live
+ * server.
+ *
+ * `images` stays ABSENT rather than an empty array on a text-only request, so
+ * the return shape of the overwhelmingly common case is untouched.
  */
 export function validateChatRequest(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -194,8 +225,15 @@ export function validateChatRequest(body) {
       },
     };
   }
+
+  const validatedImages = validateImages(body.images);
+  if (validatedImages.error) return validatedImages;
+  const { images } = validatedImages;
+
   const trimmed = message.trim();
-  if (!trimmed) {
+  // An image on its own is a legitimate question ("what is this?"), so an empty
+  // text field is only an error when nothing else was attached.
+  if (!trimmed && images.length === 0) {
     return { error: { status: 400, body: { error: 'empty_message', message: 'message must not be empty.' } } };
   }
   if (trimmed.length > MAX_MESSAGE_CHARS) {
@@ -209,7 +247,10 @@ export function validateChatRequest(body) {
       },
     };
   }
-  return { message: trimmed };
+  return {
+    message: trimmed || DEFAULT_IMAGE_PROMPT,
+    ...(images.length > 0 ? { images } : {}),
+  };
 }
 
 app.post(
@@ -247,6 +288,41 @@ app.post(
         .json({ error: 'no_agents_configured', message: 'server/config/agents.json has no models listed.' });
     }
 
+    // Vision gate. Sending an image to a text-only model is not a soft failure:
+    // depending on the provider it either 400s or the image is silently dropped
+    // and the model confidently answers about nothing. So when a message
+    // carries images the panel is narrowed to members that can actually see,
+    // and if that leaves nobody the request fails HERE — as a plain JSON 4xx,
+    // before the SSE stream opens, so the browser gets a real error rather than
+    // a stream that dribbles out 28 failures.
+    const images = validated.images ?? [];
+    let panel = models;
+    let visionNote = null;
+    if (images.length > 0) {
+      const capability = await resolveVisionModels({ baseUrl, apiKey, models, listModels });
+      panel = capability.models;
+      if (panel.length === 0) {
+        return res.status(422).json({
+          error: 'no_vision_models',
+          message:
+            'None of the configured council models can accept images. ' +
+            'Free-tier vision coverage is thin — add a vision-capable provider to your FreeLLMAPI router ' +
+            '(Gemini, Llama 4 Scout/Maverick, a *-VL model), re-run `npm run generate-agents`, ' +
+            'or list the ids explicitly in the VISION_MODELS env var.' +
+            (capability.catalogError ? ` (The router's model catalog could not be read: ${capability.catalogError})` : ''),
+          agentCount: models.length,
+          ...(capability.catalogError ? { catalogError: capability.catalogError } : {}),
+        });
+      }
+      visionNote = {
+        imageCount: images.length,
+        visionAgentCount: panel.length,
+        totalAgentCount: models.length,
+        basis: capability.basis,
+        ...(capability.catalogError ? { catalogError: capability.catalogError } : {}),
+      };
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -264,9 +340,14 @@ app.post(
     };
 
     try {
+      // Tell the UI up front that the panel shrank and on what evidence, so a
+      // 2-of-28 run never looks like 26 silent failures.
+      if (visionNote) send({ type: 'vision', ...visionNote });
+
       const result = await runCouncil({
         question: validated.message,
-        config: { baseUrl, apiKey, models },
+        images,
+        config: { baseUrl, apiKey, models: panel },
         onEvent: send,
       });
       send({ type: 'result', result });

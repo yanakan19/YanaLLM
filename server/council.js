@@ -1,4 +1,4 @@
-import { callAgentModel } from './freellmapiClient.js';
+import { callAgentModel, toMessageContent } from './freellmapiClient.js';
 import { scoreAndRank } from './scoring.js';
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -10,11 +10,16 @@ const DEFAULT_SYSTEM_PROMPT =
  * plus the full anonymous scoring matrix. `onEvent` is called with splash /
  * progress events as they happen so the caller can stream them (SSE).
  *
+ * `images` (base64 data URLs) turns the user turn into OpenAI multimodal
+ * content parts. The caller is responsible for having narrowed `models` to
+ * vision-capable ones first — this function does not filter the panel, because
+ * capability lookup is a cached network concern that belongs one level up.
+ *
  * To adapt this to your own domain: pass a custom `systemPrompt`, and/or
  * inject retrieved context by adding extra system messages before the user
  * turn (see the `extraContext` param) — this file itself stays generic.
  */
-export async function runCouncil({ question, config, systemPrompt, extraContext, onEvent }) {
+export async function runCouncil({ question, images, config, systemPrompt, extraContext, onEvent }) {
   const { baseUrl, apiKey, models } = config;
   const emit = (type, data) => onEvent?.({ type, ...data });
 
@@ -23,10 +28,15 @@ export async function runCouncil({ question, config, systemPrompt, extraContext,
   const messages = [
     { role: 'system', content: systemPrompt || DEFAULT_SYSTEM_PROMPT },
     ...(extraContext ? [{ role: 'system', content: extraContext }] : []),
-    { role: 'user', content: question },
+    { role: 'user', content: toMessageContent(question, images) },
   ];
 
-  emit('status', { message: `Consulting our ${models.length} agents…` });
+  const imageCount = Array.isArray(images) ? images.length : 0;
+  emit('status', {
+    message: imageCount
+      ? `Consulting our ${models.length} vision-capable agent${models.length === 1 ? '' : 's'}…`
+      : `Consulting our ${models.length} agents…`,
+  });
 
   const settled = await Promise.allSettled(
     models.map((model, i) => {
