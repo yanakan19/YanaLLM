@@ -7,6 +7,7 @@ import { runCouncil } from './council.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
 import { probeRouter } from './freellmapiClient.js';
+import { generateImage, describeImageFailure } from './imageClient.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 4000;
@@ -18,7 +19,27 @@ const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '64kb';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 10;
 
+// Image generation gets its OWN caps, deliberately tighter than chat's.
+// A council run is ~28 cheap text calls that any provider can serve; an image
+// is one call to the scarcest thing on the router — free media models are few,
+// slow, and the first quota to run dry. Sharing chat's 10/min would let one
+// client drain the whole day's image budget in under a minute.
+const MAX_IMAGE_PROMPT_CHARS = Number(process.env.MAX_IMAGE_PROMPT_CHARS) || 1000;
+const IMAGE_RATE_LIMIT_WINDOW_MS = Number(process.env.IMAGE_RATE_LIMIT_WINDOW_MS) || 300_000;
+const IMAGE_RATE_LIMIT_MAX = Number(process.env.IMAGE_RATE_LIMIT_MAX) || 3;
+
 const chatLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
+const imageLimiter = createRateLimiter({ windowMs: IMAGE_RATE_LIMIT_WINDOW_MS, max: IMAGE_RATE_LIMIT_MAX });
+
+/**
+ * Test seam: empty both limiters' buckets. The limiters are module-level
+ * singletons, so without this one test's requests count against the next
+ * one's allowance. Same role as resetRouterHealthCache below.
+ */
+export function resetRateLimiters() {
+  chatLimiter.reset();
+  imageLimiter.reset();
+}
 
 // Behind a proxy (the Fly configs in deploy/fly put one in front), req.ip is
 // the proxy's address unless express is told to trust it — which would collapse
@@ -172,7 +193,12 @@ app.get(
   '/api/config',
   asyncRoute(async (req, res) => {
     const models = await loadAgentModels();
-    res.json({ agentCount: models.length, configured: isConfigured(), maxMessageChars: MAX_MESSAGE_CHARS });
+    res.json({
+      agentCount: models.length,
+      configured: isConfigured(),
+      maxMessageChars: MAX_MESSAGE_CHARS,
+      maxImagePromptChars: MAX_IMAGE_PROMPT_CHARS,
+    });
   }),
 );
 
@@ -276,6 +302,91 @@ app.post(
     } finally {
       if (!res.writableEnded) res.end();
     }
+  }),
+);
+
+/**
+ * Validates an /api/image body. Same shape and same contract as
+ * validateChatRequest — `{ prompt }` or `{ error: { status, body } }` — so the
+ * two endpoints report bad input identically. Pure, hence unit-testable.
+ */
+export function validateImageRequest(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: { status: 400, body: { error: 'invalid_body', message: 'Request body must be a JSON object.' } } };
+  }
+  const { prompt } = body;
+  if (typeof prompt !== 'string') {
+    return {
+      error: { status: 400, body: { error: 'invalid_prompt', message: 'prompt is required and must be a string.' } },
+    };
+  }
+  const trimmed = prompt.trim();
+  if (!trimmed) {
+    return { error: { status: 400, body: { error: 'empty_prompt', message: 'prompt must not be empty.' } } };
+  }
+  if (trimmed.length > MAX_IMAGE_PROMPT_CHARS) {
+    return {
+      error: {
+        status: 413,
+        body: {
+          error: 'prompt_too_long',
+          message: `prompt must be ${MAX_IMAGE_PROMPT_CHARS} characters or fewer (got ${trimmed.length}).`,
+        },
+      },
+    };
+  }
+  return { prompt: trimmed };
+}
+
+// Single routed image request — NO council fan-out. See imageClient.js for why.
+// Plain JSON in, plain JSON out: unlike /api/chat there is nothing to stream,
+// since an image arrives in one piece or not at all.
+app.post(
+  '/api/image',
+  asyncRoute(async (req, res) => {
+    const validated = validateImageRequest(req.body ?? null);
+    if (validated.error) {
+      return res.status(validated.error.status).json(validated.error.body);
+    }
+
+    const limit = imageLimiter.hit(resolveClientIp(req, { trustProxy: TRUST_PROXY, clientIpHeader: CLIENT_IP_HEADER }));
+    res.setHeader('X-RateLimit-Limit', String(IMAGE_RATE_LIMIT_MAX));
+    res.setHeader('X-RateLimit-Remaining', String(limit.remaining));
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+      return res.status(429).json({
+        error: 'rate_limited',
+        message: `Too many image requests. Try again in ${limit.retryAfterSeconds}s.`,
+      });
+    }
+
+    const baseUrl = process.env.FREELLMAPI_BASE_URL;
+    const apiKey = process.env.FREELLMAPI_API_KEY;
+    if (!baseUrl || !apiKey) {
+      return res.status(503).json({
+        error: 'not_configured',
+        message: 'Set FREELLMAPI_BASE_URL and FREELLMAPI_API_KEY in .env — see README setup.',
+      });
+    }
+
+    const result = await generateImage({ baseUrl, apiKey, prompt: validated.prompt });
+
+    if (!result.ok) {
+      // The sanitised upstream detail is for the operator's log only; the
+      // client gets a fixed message from describeImageFailure and nothing else.
+      console.error(`[image] generation failed (${result.errorCode}): ${result.error}`);
+      const failure = describeImageFailure(result.errorCode);
+      return res.status(failure.status).json({ ...failure.body, errorCode: result.errorCode });
+    }
+
+    res.json({
+      ok: true,
+      dataUrl: result.dataUrl,
+      mimeType: result.mimeType,
+      bytes: result.bytes,
+      model: result.model,
+      latencyMs: result.latencyMs,
+    });
   }),
 );
 

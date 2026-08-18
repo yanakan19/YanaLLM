@@ -127,6 +127,63 @@ body {
 }
 .ranking tr.winner { color: var(--accent-2); }
 
+.modes {
+  display: flex;
+  gap: 6px;
+  padding: 4px 0 8px;
+}
+.mode {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.mode.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--panel-2);
+}
+.mode:disabled { opacity: 0.5; cursor: default; }
+
+.image-card {
+  align-self: flex-start;
+  max-width: 85%;
+  padding: 8px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.image-card img {
+  display: block;
+  max-width: 100%;
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.image-card .meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.image-card .dl {
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--accent-2);
+  color: #14332c;
+  font-weight: 600;
+  text-decoration: none;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
 .composer {
   display: flex;
   gap: 8px;

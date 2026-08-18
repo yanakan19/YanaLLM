@@ -105,8 +105,9 @@ worked example of steps 1-3 above, if you want to see it applied.
 | --- | --- |
 | `GET /api/live` | Liveness: `{ ok: true, uptimeSeconds }` whenever the process is serving HTTP. Checks nothing else — this is what the Docker `HEALTHCHECK` probes. |
 | `GET /api/health` | Readiness: `{ ok, configured, agentCount, routerReachable, routerCheckedAt, … }`. `ok` requires the env vars set, at least one agent model configured, *and* a real `GET /v1/models` probe of the router succeeding — it returns **503** when not ready. The probe is cached for `ROUTER_HEALTH_TTL_MS` (default 45s) and concurrent callers share one in-flight request, so polling costs at most one router call per TTL. Don't wire it to anything that restarts the app on a false: a down router is not fixed by a restart. Use `/api/live` for that. |
-| `GET /api/config` | `{ agentCount, configured, maxMessageChars }` for the UI. |
+| `GET /api/config` | `{ agentCount, configured, maxMessageChars, maxImagePromptChars }` for the UI. |
 | `POST /api/chat` | `{ "message": "…" }` → a `text/event-stream` of `status` / `agent` / `result` / `error` events. |
+| `POST /api/image` | `{ "prompt": "…" }` → `{ ok, dataUrl, mimeType, bytes, model, latencyMs }`. Plain JSON, not SSE — see [Image generation](#image-generation). |
 
 `POST /api/chat` fails fast with a JSON error body rather than a 500 or a
 hang:
@@ -194,6 +195,128 @@ after 30s if something is still hanging.
 returns a `failureCounts` tally (e.g. `{ rate_limited: 4, timeout: 1 }`)
 so a caller can tell "the router is down" apart from "one flaky model".
 
+## Image generation
+
+`POST /api/image` generates a single image through the same router, using
+FreeLLMAPI's OpenAI-compatible `POST /v1/images/generations`.
+
+```bash
+curl -X POST http://localhost:4000/api/image \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"a red fox in the snow, watercolour"}'
+```
+
+```jsonc
+{
+  "ok": true,
+  "dataUrl": "data:image/png;base64,iVBORw0KGgo…",  // ready for <img src>
+  "mimeType": "image/png",
+  "bytes": 208431,                                   // decoded size
+  "model": "auto",
+  "latencyMs": 8210
+}
+```
+
+In the UI: switch to **🎨 Image** next to the composer, or type
+`/image a red fox` (also `/img`, `/draw`) from either mode. You get a
+loading state, the image inline, and a **Download** button.
+
+> **⚠️ You need a media-capable provider key, and you probably don't have one.**
+> This is the honest caveat, not boilerplate. Most of the free tiers
+> FreeLLMAPI aggregates are **text-only** — free image models are far scarcer
+> than free chat models, and several providers that once offered them have
+> since dropped or gated them. If your router has no provider that serves a
+> media model, **every call to this endpoint returns
+> `503 no_image_model`**, and no amount of retrying will change that. The fix
+> is on the router: add a key for a provider that actually serves image
+> models, on the FreeLLMAPI Keys page. Where free chat is degraded-but-usable,
+> free image generation is realistically all-or-nothing.
+
+### Why there is no council for images
+
+`/api/chat` fans one question out to ~28 models and ranks the answers.
+`/api/image` deliberately does **not**. Three reasons:
+
+1. **Quota.** Image models are the scarcest thing on the router (see the
+   caveat above). Fanning out would multiply the budget that runs dry first
+   by N, to no benefit.
+2. **Nothing to rank with.** `server/scoring.js` scores *text* — keyword
+   overlap, structure, hedge words. None of it means anything applied to a
+   PNG, so there is no honest way to pick a winner from a panel of images.
+3. **Latency.** A free image model taking 30–60s is normal; waiting on the
+   slowest of N would be minutes.
+
+So one routed request goes out, with `model` from `IMAGE_MODEL` (default
+`auto`, letting the router pick whichever media provider it currently has a
+working key for). Pin a concrete catalog id there if you want a specific
+model — the opposite of the chat path, which pins ids precisely to bypass
+the router's own capped fusion panel.
+
+### Configuration
+
+| Var | Default | What it does |
+| --- | --- | --- |
+| `IMAGE_MODEL` | `auto` | Model id sent to the router. `auto` lets it route. |
+| `IMAGE_SIZE` | *(unset)* | Passed through as `size` only when set — providers disagree on valid values, and a wrong one is a 400. |
+| `IMAGE_TIMEOUT_SECONDS` | `60` | Deadline for the whole request. Its own constant, well above chat's 25s, so raising it can't stretch the council's fan-out budget. |
+| `MAX_IMAGE_PROMPT_CHARS` | `1000` | Longest accepted prompt. |
+| `MAX_IMAGE_BYTES` | `6291456` (6 MB) | Ceiling on the decoded image. A data URL costs ~4/3 of this on the wire, so this is not a generous knob. |
+| `IMAGE_RATE_LIMIT_WINDOW_MS` | `300000` (5 min) | Per-IP window. |
+| `IMAGE_RATE_LIMIT_MAX` | `3` | Requests per window per IP. |
+
+The rate limit is **its own bucket**, much tighter than chat's 10/min, and
+reuses `server/rateLimit.js` unchanged. Exhausting one endpoint's allowance
+leaves the other's intact. The rationale is the same as everything else here:
+one image call spends the scarcest quota on the router, so 3 per 5 minutes is
+already generous where 10 per minute would let one client drain a day's image
+budget in under a minute.
+
+### Response shapes handled
+
+OpenAI-compatible image endpoints are inconsistent about what they return, so
+`server/imageClient.js` accepts all of these and always hands the browser a
+data URL:
+
+- `{ data: [{ b64_json }] }` — the common case, and what we ask for.
+- `{ data: [{ url }] }` — the image is fetched server-side and inlined, so
+  the client never sees a provider CDN URL. Only `http(s)` is followed; a
+  `file://` or other scheme is refused rather than becoming an SSRF primitive.
+- `{ data: [{ url: "data:image/png;base64,…" }] }` — passed through.
+- `{ images: [...] }` and a bare `{ b64_json }` / `{ url }` envelope.
+
+Format is decided by **magic bytes**, not by a provider-supplied content type,
+and only `png`/`jpeg`/`gif`/`webp` are accepted — so an HTML error page or an
+SVG can never reach the browser inside an `<img src="data:…">`. Both the JSON
+envelope and the decoded image are size-capped before they are allocated.
+
+### Error surface
+
+Failures are classified with the same `ErrorCodes` taxonomy as the chat path
+(`ImageErrorCodes` is that object plus `no_image_model` and
+`image_too_large`), then mapped to a **fixed** human message. Nothing from the
+router, the provider, or the thrown error is interpolated into what the client
+receives — the sanitised upstream detail goes to the server log only, with
+keys, bearer tokens and URLs redacted there too.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| 400 | `invalid_json` / `invalid_body` | body isn't valid JSON, or isn't an object |
+| 400 | `invalid_prompt` / `empty_prompt` | `prompt` missing, not a string, or blank |
+| 413 | `prompt_too_long` | over `MAX_IMAGE_PROMPT_CHARS` |
+| 400 | `image_rejected` | the model refused the prompt |
+| 429 | `rate_limited` | over this endpoint's own per-IP limit — carries `Retry-After` |
+| 429 | `image_quota_exhausted` | the router's upstream free-tier image quota is spent |
+| 502 | `image_auth_failure` | the router rejected this app's key |
+| 502 | `image_upstream_error` | router unreachable, or it failed generating |
+| 502 | `image_too_large` | the image blew `MAX_IMAGE_BYTES` |
+| 502 | `image_failed` | a 2xx we couldn't get a usable image out of |
+| 503 | `no_image_model` | **no media-capable provider — see the caveat above** |
+| 503 | `not_configured` | router env vars missing |
+| 504 | `image_timeout` | no image within `IMAGE_TIMEOUT_SECONDS` |
+
+Each body also carries the internal `errorCode` so an operator can correlate
+with the server log without the message itself carrying upstream text.
+
 ## Tests
 
 ```bash
@@ -205,7 +328,10 @@ npm run test:watch
 Unit tests live in `tests/` and cover `server/scoring.js` (every criterion
 scorer plus `scoreAndRank`'s ranking), `server/council.js` (`runCouncil`
 with a mocked FreeLLMAPI client: fan-out, partial failure, total failure,
-SSE event ordering), `server/rateLimit.js`, and `/api/chat`'s request
+SSE event ordering), `server/rateLimit.js`, `server/imageClient.js` and
+`/api/image` (both response shapes against a stub router, the byte caps,
+the timeout path, the per-endpoint rate limit, and the friendly-error
+mapping including `no_image_model`), and `/api/chat`'s request
 validation. They never touch the network.
 
 ## Remote deployment

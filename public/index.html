@@ -15,6 +15,11 @@
 
     <main id="thread" class="thread"></main>
 
+    <div class="modes" role="group" aria-label="Mode">
+      <button type="button" id="mode-chat" class="mode active" data-mode="chat" aria-pressed="true">💬 Council</button>
+      <button type="button" id="mode-image" class="mode" data-mode="image" aria-pressed="false">🎨 Image</button>
+    </div>
+
     <form id="composer" class="composer">
       <input id="input" type="text" placeholder="Ask something…" autocomplete="off" />
       <button type="submit">Send</button>
