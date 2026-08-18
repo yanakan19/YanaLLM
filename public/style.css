@@ -127,6 +127,43 @@ body {
 }
 .ranking tr.winner { color: var(--accent-2); }
 
+/* Sources the council was given, listed under the answer that cites them as
+   [Source 1]… — same order, same numbers. */
+.sources {
+  align-self: flex-start;
+  max-width: 85%;
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 4px 0;
+}
+.sources .sources-head { text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.68rem; opacity: 0.8; }
+.sources a { color: var(--accent-2); text-decoration: none; }
+.sources a:hover { text-decoration: underline; }
+.sources .src-num { color: var(--muted); }
+.sources .src-note { opacity: 0.7; font-style: italic; }
+
+.web-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.web-toggle:has(input:checked) { color: var(--accent-2); border-color: var(--accent-2); }
+/* .composer input is flex:1 — the checkbox must opt out of that. */
+.web-toggle input { flex: 0 0 auto; width: auto; padding: 0; margin: 0; cursor: pointer; }
+.web-toggle[hidden] { display: none; }
+
 .composer {
   display: flex;
   gap: 8px;

@@ -7,6 +7,7 @@ import { runCouncil } from './council.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
 import { probeRouter } from './freellmapiClient.js';
+import { gatherWebContext, extractUrls, resolveSearchProvider, WEB_ACCESS_ENABLED } from './webRetrieval.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 4000;
@@ -172,12 +173,20 @@ app.get(
   '/api/config',
   asyncRoute(async (req, res) => {
     const models = await loadAgentModels();
-    res.json({ agentCount: models.length, configured: isConfigured(), maxMessageChars: MAX_MESSAGE_CHARS });
+    res.json({
+      agentCount: models.length,
+      configured: isConfigured(),
+      maxMessageChars: MAX_MESSAGE_CHARS,
+      // Lets the UI decide whether to render the web toggle at all, and to
+      // say honestly which search provider is behind it.
+      webEnabled: WEB_ACCESS_ENABLED,
+      webSearchProvider: WEB_ACCESS_ENABLED ? resolveSearchProvider().provider : 'none',
+    });
   }),
 );
 
 /**
- * Validates an /api/chat body. Returns either `{ message }` or
+ * Validates an /api/chat body. Returns either `{ message, web }` or
  * `{ error: { status, body } }` describing the 4xx to send — kept pure so
  * it is unit-testable without a live server.
  */
@@ -185,7 +194,12 @@ export function validateChatRequest(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { error: { status: 400, body: { error: 'invalid_body', message: 'Request body must be a JSON object.' } } };
   }
-  const { message } = body;
+  const { message, web } = body;
+  if (web !== undefined && typeof web !== 'boolean') {
+    return {
+      error: { status: 400, body: { error: 'invalid_web', message: 'web must be a boolean when present.' } },
+    };
+  }
   if (typeof message !== 'string') {
     return {
       error: {
@@ -209,7 +223,7 @@ export function validateChatRequest(body) {
       },
     };
   }
-  return { message: trimmed };
+  return { message: trimmed, web: web === true };
 }
 
 app.post(
@@ -264,9 +278,44 @@ app.post(
     };
 
     try {
+      // ---- Pre-council retrieval -------------------------------------
+      // Runs ONCE, before the fan-out, and its output rides along as
+      // extraContext on that single round. Anything fetched here is paid
+      // for by every agent, so it is budgeted hard in webRetrieval.js.
+      //
+      // Two ways in: the explicit `web: true` flag, or a bare http(s) URL
+      // typed into the message. A pasted URL alone reads those pages only
+      // and never spends a search — the user already said what to read.
+      const typedUrls = extractUrls(validated.message);
+      const wantsWeb = WEB_ACCESS_ENABLED && (validated.web || typedUrls.length > 0);
+
+      let webContext = null;
+      if (validated.web && !WEB_ACCESS_ENABLED) {
+        send({ type: 'status', message: 'Web access is disabled on this server — answering without it.' });
+      } else if (wantsWeb) {
+        webContext = await gatherWebContext({
+          message: validated.message,
+          // Flag off + URL present => the user pasted a link, not a request
+          // to go searching.
+          explicitUrlsOnly: !validated.web && typedUrls.length > 0,
+          onStatus: (message) => send({ type: 'status', message }),
+        });
+        send({
+          type: 'sources',
+          ok: webContext.ok,
+          searchStatus: webContext.searchStatus,
+          sources: webContext.sources,
+          ...(webContext.failedSources?.length ? { failedSources: webContext.failedSources } : {}),
+          ...(webContext.truncated ? { truncated: true } : {}),
+        });
+      }
+
       const result = await runCouncil({
         question: validated.message,
         config: { baseUrl, apiKey, models },
+        ...(webContext?.ok
+          ? { systemPrompt: webContext.systemPrompt, extraContext: webContext.extraContext }
+          : {}),
         onEvent: send,
       });
       send({ type: 'result', result });

@@ -2,6 +2,8 @@ const thread = document.getElementById('thread');
 const composer = document.getElementById('composer');
 const input = document.getElementById('input');
 const sendButton = composer.querySelector('button[type="submit"]');
+const webToggle = document.getElementById('web-toggle');
+const webCheckbox = document.getElementById('web');
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -79,6 +81,60 @@ function escapeAttr(s) {
   return String(s).replace(/"/g, '&quot;');
 }
 
+/**
+ * The sources the council was actually given, numbered to match the
+ * [Source N] citations in the answer above. Built with DOM calls rather than
+ * innerHTML: every string here (titles, URLs) came off a third-party page.
+ */
+function addSources(evt) {
+  const el = document.createElement('div');
+  el.className = 'sources';
+
+  const head = document.createElement('div');
+  head.className = 'sources-head';
+  head.textContent = evt.ok
+    ? `Sources${evt.truncated ? ' (truncated to fit the context budget)' : ''}`
+    : 'No web sources';
+  el.appendChild(head);
+
+  (evt.sources || []).forEach((src, i) => {
+    const row = document.createElement('div');
+    const num = document.createElement('span');
+    num.className = 'src-num';
+    num.textContent = `[${i + 1}] `;
+    row.appendChild(num);
+
+    const link = document.createElement('a');
+    link.href = src.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer nofollow';
+    link.textContent = src.title || src.url;
+    link.title = src.url;
+    row.appendChild(link);
+
+    if (src.truncated) {
+      const note = document.createElement('span');
+      note.className = 'src-note';
+      note.textContent = ' — partially read';
+      row.appendChild(note);
+    }
+    el.appendChild(row);
+  });
+
+  if (!evt.ok) {
+    const note = document.createElement('div');
+    note.className = 'src-note';
+    note.textContent =
+      evt.searchStatus === 'unavailable'
+        ? 'Web search was unavailable, so this answer is unsourced.'
+        : 'Nothing readable came back, so this answer is unsourced.';
+    el.appendChild(note);
+  }
+
+  thread.appendChild(el);
+  thread.scrollTop = thread.scrollHeight;
+}
+
 composer.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (busy) return;
@@ -99,11 +155,18 @@ composer.addEventListener('submit', async (e) => {
 async function runChat(message) {
   const splash = addSplash('Thinking…');
   let agentLog = null;
+  // Held back until the answer is on screen, so the links read as citations
+  // for the message above them rather than a banner nobody connects to it.
+  let pendingSources = null;
+
+  // Read here, not in the submit handler, so the toggle stays a one-line
+  // concern of the request itself.
+  const useWeb = Boolean(webCheckbox && webCheckbox.checked);
 
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, web: useWeb }),
   });
 
   if (!res.ok || !res.body) {
@@ -148,13 +211,17 @@ async function runChat(message) {
       chip.textContent = `Agent ${evt.agentNumber} ${evt.ok ? '✓' : '✗'}`;
       agentLog.appendChild(chip);
       thread.scrollTop = thread.scrollHeight;
+    } else if (evt.type === 'sources') {
+      pendingSources = evt;
     } else if (evt.type === 'result') {
       splash.remove();
       if (!evt.result.ok) {
         addMessage(`Council failed: ${evt.result.error}`, 'bot');
+        if (pendingSources) addSources(pendingSources);
         return;
       }
       addMessage(evt.result.winner.content, 'bot');
+      if (pendingSources) addSources(pendingSources);
       addRanking(evt.result);
     } else if (evt.type === 'error') {
       splash.querySelector('.txt').textContent = `Error: ${evt.message}`;
@@ -174,4 +241,12 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
     addMessage(`Council of ${cfg.agentCount} agents is ready. Ask anything.`, 'bot');
   }
   if (cfg.maxMessageChars) input.maxLength = cfg.maxMessageChars;
+  // Only offer the toggle if the server will honour it. When no search
+  // provider is reachable it still has a job: pasted links are read.
+  if (webToggle && cfg.webEnabled) {
+    webToggle.hidden = false;
+    if (cfg.webSearchProvider === 'none') {
+      webToggle.title = 'No search provider is configured — pasting a link still reads that page.';
+    }
+  }
 }).catch(() => {});

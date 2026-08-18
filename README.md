@@ -105,8 +105,8 @@ worked example of steps 1-3 above, if you want to see it applied.
 | --- | --- |
 | `GET /api/live` | Liveness: `{ ok: true, uptimeSeconds }` whenever the process is serving HTTP. Checks nothing else — this is what the Docker `HEALTHCHECK` probes. |
 | `GET /api/health` | Readiness: `{ ok, configured, agentCount, routerReachable, routerCheckedAt, … }`. `ok` requires the env vars set, at least one agent model configured, *and* a real `GET /v1/models` probe of the router succeeding — it returns **503** when not ready. The probe is cached for `ROUTER_HEALTH_TTL_MS` (default 45s) and concurrent callers share one in-flight request, so polling costs at most one router call per TTL. Don't wire it to anything that restarts the app on a false: a down router is not fixed by a restart. Use `/api/live` for that. |
-| `GET /api/config` | `{ agentCount, configured, maxMessageChars }` for the UI. |
-| `POST /api/chat` | `{ "message": "…" }` → a `text/event-stream` of `status` / `agent` / `result` / `error` events. |
+| `GET /api/config` | `{ agentCount, configured, maxMessageChars, webEnabled, webSearchProvider }` for the UI. |
+| `POST /api/chat` | `{ "message": "…", "web": false }` → a `text/event-stream` of `status` / `sources` / `agent` / `result` / `error` events. `web` is optional — see [Web access](#web-access). |
 
 `POST /api/chat` fails fast with a JSON error body rather than a 500 or a
 hang:
@@ -117,6 +117,7 @@ hang:
 | 400 | `invalid_body` | body isn't a JSON object |
 | 400 | `invalid_message` | `message` missing or not a string |
 | 400 | `empty_message` | `message` is blank/whitespace |
+| 400 | `invalid_web` | `web` present but not a boolean |
 | 413 | `message_too_long` | over `MAX_MESSAGE_CHARS` (default 4000) |
 | 413 | `body_too_large` | over `JSON_BODY_LIMIT` (default 64kb) |
 | 429 | `rate_limited` | over `RATE_LIMIT_MAX` runs per `RATE_LIMIT_WINDOW_MS` per IP (default 10/min) — response carries `Retry-After` |
@@ -194,6 +195,182 @@ after 30s if something is still hanging.
 returns a `failureCounts` tally (e.g. `{ rate_limited: 4, timeout: 1 }`)
 so a caller can tell "the router is down" apart from "one flaky model".
 
+## Web access
+
+`POST /api/chat` accepts an optional `web: true`. When set, the server does a
+**single pre-council retrieval pass** — search, then read a handful of pages —
+and injects what it found through `runCouncil()`'s existing `extraContext`
+parameter, on the same one round of fan-out.
+
+That "single pass" is the whole design constraint. One question already costs
+~28 upstream calls; a per-agent tool-calling loop would multiply retrieval by
+28 as well. So retrieval happens once, up front, and every agent sees the same
+gathered material. There are deliberately no tool-calling loops in
+`server/webRetrieval.js`.
+
+Two ways in:
+
+| Request | What happens |
+| --- | --- |
+| `{ "message": "…", "web": true }` | Search the web, open the top results, inject them. |
+| `{ "message": "summarise https://example.com/x" }` | A bare `http(s)` URL in the message is read **without** a search — the user already said what to read. No flag needed. |
+| both | Read the pasted links *and* search. |
+
+The council is told, via `systemPrompt`, to cite anything web-derived as
+`[Source N]` and never to invent a source. The `[Source N]` numbering matches
+the order of the `sources` array on the new SSE event, so the third link in the
+UI and a `[Source 3]` citation are the same page. Sources that failed to load
+are reported separately and are never numbered.
+
+### SSE events
+
+Retrieval streams the same `{ type: 'status', message }` events the council
+already uses ("Searching the web…", "Reading example.com…", "Read 3 sources."),
+so the existing splash handler renders them with no special case. One new event
+type is added, emitted **before** the council starts:
+
+```jsonc
+{ "type": "sources", "ok": true, "searchStatus": "ok", "truncated": false,
+  "sources": [{ "ok": true, "title": "…", "url": "https://…", "truncated": false }],
+  "failedSources": [{ "ok": false, "url": "https://…", "errorCode": "timeout" }] }
+```
+
+### Limits
+
+Every one of these is a hard cap, tunable by env, and each has a matching
+argument so tests never mutate `process.env`:
+
+| Var | Default | What it bounds |
+| --- | --- | --- |
+| `WEB_ACCESS_ENABLED` | `true` | Set `false` to refuse retrieval entirely; the UI hides the toggle. |
+| `WEB_FETCH_TIMEOUT_MS` | `8000` | Whole-fetch deadline **including all redirect hops**. |
+| `WEB_MAX_RESPONSE_BYTES` | `524288` | Bytes read off the wire per page. Enforced *while streaming*, so an endless body is cut off rather than buffered. |
+| `WEB_MAX_REDIRECTS` | `3` | Redirect hops. Every hop is re-validated. |
+| `WEB_PAGE_MAX_CHARS` | `4000` | Extracted text kept from one page. |
+| `WEB_CONTEXT_MAX_CHARS` | `12000` | Total injected context across all sources. |
+| `WEB_MAX_SOURCES` | `4` | Pages actually opened for one question. |
+| `WEB_SEARCH_RESULTS` | `5` | Search hits requested before choosing what to open. |
+
+Truncation is always **visible in the text the model reads**:
+`… [truncated: 812 more characters omitted]`, and
+`… [truncated: 2 further source(s) omitted — the context budget of 12000 characters was reached]`.
+A silent truncation is the dangerous kind — a model that cannot see the cut
+will happily reason as though the missing half agreed with it.
+
+Only textual responses are accepted (`text/html`, `application/xhtml+xml`,
+`text/plain`, `text/markdown`, `application/json`); a PDF or an image is
+reported as an unreadable source rather than fed to the council as bytes.
+Bodies compressed despite our `Accept-Encoding: identity` are decompressed with
+`maxOutputLength` set to the same byte cap, so a zip bomb fails closed.
+
+### Extraction
+
+`extractReadableText()` is a compact regex extractor: it drops
+`script`/`style`/`noscript`/`svg`/`iframe`/`nav`/`footer`/`aside`/`form`,
+converts block tags to line breaks and `<li>` to bullets, strips the remaining
+tags, then decodes entities — in that order, so `&lt;script&gt;` in body text
+can never be resurrected into a tag.
+
+It is **not a browser** and does not pretend to be. A JavaScript-rendered SPA
+yields little or nothing, and reports `empty_extraction` rather than an empty
+source. That is the accepted trade for not shipping a headless browser.
+
+### Search provider — and how fragile it is
+
+**Default: DuckDuckGo's HTML endpoint (`html.duckduckgo.com/html/`), keyless.**
+It is the only genuinely keyless option that still works from a server, which
+is why it is the default. Be honest about what that means:
+
+- It is **unofficial and undocumented**. Nothing is promised and nothing is
+  versioned.
+- DDG **rate-limits by IP** and will serve a bot challenge instead of results
+  from a busy or datacentre address. A deployed server is exactly such an
+  address, so expect this in production more than in local dev.
+- The result markup has changed before and will change again. The parser keys
+  on `result__a` / `result__snippet` and will simply stop matching when it does.
+
+When any of that happens the parser yields nothing, and that is reported as
+`no_results_parsed` → **"search unavailable"**. It is never reported as zero
+results, and results are never fabricated to paper over it. The council then
+answers the question without the web and the UI says the answer is unsourced.
+
+**Optional: Brave Search (`SEARCH_API_KEY`).** Set it and Brave's JSON API is
+used first, with DDG as the fallback. It has a free tier, is a documented
+contract, and does not break on a markup change — the recommended setting for
+anything you actually depend on.
+
+| Var | Effect |
+| --- | --- |
+| `SEARCH_API_KEY` | Brave Search key. Present ⇒ Brave first, DDG fallback. |
+| `SEARCH_PROVIDER` | `auto` (default), `brave`, `duckduckgo`, or `none`. `brave` without a key resolves to `none`. |
+
+`none` disables search while still allowing pasted links to be read.
+`GET /api/config` reports the resolved provider so the UI can say so.
+
+### SSRF policy
+
+This module fetches URLs that a user chose, which makes it the one place in
+this app where server-side request forgery is a real risk. The policy is
+mandatory and applies identically to the first URL, to **every redirect hop**,
+and to every URL that comes back from a search.
+
+A URL is refused unless all of the following hold:
+
+1. **Scheme is `http` or `https`.** `file:`, `ftp:`, `gopher:`, `data:`,
+   `javascript:`, `ws:` and everything else are refused.
+2. **No embedded credentials.** `http://user:pass@host/` is refused.
+3. **Hostname is not a reserved local name** — `localhost`, `*.localhost`,
+   `*.local`, `*.internal`, `*.home.arpa`.
+4. **Hostname is not the FreeLLMAPI router**, by name *or* by resolved
+   address — so a hostname an attacker points at the router's IP is refused
+   too. Without this, "read this URL" becomes a relay onto internal services.
+5. **Every resolved address is public.** The hostname is resolved and *all*
+   returned addresses are checked, not just the first. Refused ranges:
+
+   | IPv4 | IPv6 |
+   | --- | --- |
+   | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16` (incl. cloud metadata `169.254.169.254`), `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4` | `::/96` (incl. `::` and `::1`), `64:ff9b::/96`, `100::/64`, `2001:db8::/32`, `fc00::/7`, `fe80::/10`, `ff00::/8` |
+
+   Literal IPs are checked by the same code as resolved ones, and every
+   address is normalised to its 16-byte form first — so `::ffff:127.0.0.1`
+   and `127.0.0.1` are caught by one rule, with no second code path to forget.
+6. **Port is 80, 443, 8080 or 8443.** Cheap depth: it stops a *public*
+   hostname being used to reach Redis, Postgres or memcached.
+
+Two details that make the difference between real protection and a check an
+attacker can race:
+
+- **Per-hop revalidation.** A public URL that `302`s to
+  `http://169.254.169.254/` is the most common real SSRF in the wild, and it is
+  only caught if the check runs on every hop. It does.
+- **Address pinning (DNS rebinding).** After the check passes, the connection
+  is pinned to the exact addresses that were vetted, via a custom `lookup`
+  passed to `node:http`/`node:https`. Without this the socket would do its own
+  second DNS lookup, and a name that answered publicly during the check could
+  answer `127.0.0.1` microseconds later during the connect. This is why the
+  module uses `node:http`/`node:https` rather than global `fetch`: undici does
+  not expose a `lookup` hook on Node 20 without taking the package as a
+  dependency.
+
+There is one bypass argument, `allowPrivateAddresses`, used **only** by the
+test suite to point `fetchUrl` at a fixture server on `127.0.0.1`. It is a
+function parameter — never read from env, never reachable from a request body —
+so no deployment or request can flip it. It also accepts an explicit
+`["host:port"]` allowlist, which is how the tests prove that a redirect *out
+of* an exempted fixture into a private range is still refused.
+
+Note that this module connects **directly** and does not honour `HTTP_PROXY` /
+`HTTPS_PROXY`; address pinning and an egress proxy are mutually exclusive by
+nature. Behind a mandatory egress proxy, retrieval will fail closed.
+
+### Dependencies
+
+None. This feature adds no runtime dependency. `html-to-text` was the obvious
+candidate and was evaluated and dropped: at v10 it pulls in a `deepmerge-ts`
+version carrying a high-severity advisory, and this repo ships two runtime deps
+in total. For a module whose entire job is touching attacker-influenced URLs, a
+compact extractor that can be read end to end is the better trade.
+
 ## Tests
 
 ```bash
@@ -206,7 +383,21 @@ Unit tests live in `tests/` and cover `server/scoring.js` (every criterion
 scorer plus `scoreAndRank`'s ranking), `server/council.js` (`runCouncil`
 with a mocked FreeLLMAPI client: fan-out, partial failure, total failure,
 SSE event ordering), `server/rateLimit.js`, and `/api/chat`'s request
-validation. They never touch the network.
+validation.
+
+`server/webRetrieval.js` is covered by `tests/webRetrieval.test.js` — every
+blocked IP range (v4, v6 and v4-mapped), every refused scheme, credentials,
+ports, reserved hostnames, the router-host rules, redirects into each of those,
+the byte/timeout/redirect/character caps, extraction against fixture HTML, the
+context budget and its truncation markers, DuckDuckGo parsing against fixture
+markup, and the search-unavailable path. `tests/chatWeb.test.js` covers the
+`/api/chat` wiring with retrieval and the council both mocked.
+
+These never reach the public internet: fixture origins are booted on ephemeral
+ports (the pattern `tests/endpoints.test.js` already uses), so the SSRF guards
+are provable offline and no test depends on a search engine being in a good
+mood. The one exception is loopback DNS, which the reserved-hostname and
+router-address tests resolve locally.
 
 ## Remote deployment
 

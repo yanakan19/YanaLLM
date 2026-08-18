@@ -5,7 +5,21 @@ const err = (body) => validateChatRequest(body).error;
 
 describe('validateChatRequest', () => {
   it('accepts a valid message and trims it', () => {
-    expect(validateChatRequest({ message: '  hello  ' })).toEqual({ message: 'hello' });
+    expect(validateChatRequest({ message: '  hello  ' })).toEqual({ message: 'hello', web: false });
+  });
+
+  it('defaults web to false and accepts an explicit boolean', () => {
+    expect(validateChatRequest({ message: 'hi' }).web).toBe(false);
+    expect(validateChatRequest({ message: 'hi', web: true }).web).toBe(true);
+    expect(validateChatRequest({ message: 'hi', web: false }).web).toBe(false);
+  });
+
+  it('rejects a non-boolean web flag rather than coercing it', () => {
+    for (const web of ['true', 1, 0, null, {}, []]) {
+      const e = err({ message: 'hi', web });
+      expect(e.status).toBe(400);
+      expect(e.body.error).toBe('invalid_web');
+    }
   });
 
   it('rejects non-object bodies', () => {
@@ -39,6 +53,6 @@ describe('validateChatRequest', () => {
   });
 
   it('ignores extra fields', () => {
-    expect(validateChatRequest({ message: 'hi', evil: true })).toEqual({ message: 'hi' });
+    expect(validateChatRequest({ message: 'hi', evil: true })).toEqual({ message: 'hi', web: false });
   });
 });
