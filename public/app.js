@@ -1,3 +1,5 @@
+import { splitMath, codeBody, looksLikeLatex, toTexDocument } from './latex.js';
+
 const thread = document.getElementById('thread');
 const composer = document.getElementById('composer');
 const input = document.getElementById('input');
@@ -6,10 +8,24 @@ const modeButtons = [...document.querySelectorAll('.mode')];
 const codeModeToggle = document.getElementById('code-mode');
 const codeLanguageSelect = document.getElementById('code-language');
 const codeRow = document.querySelector('.code-controls');
+
+// MERGE NOTE: two independent attachment systems share this composer and both
+// arrived using the ids `attach` / `file-input` / `attachments`. They are NOT
+// the same feature and must not be collapsed into one:
+//   * IMAGES (feat/vision) are downscaled in the browser and sent inline on
+//     /api/chat as data URLs — the models look at them.
+//   * DOCUMENTS (feat/files) are POSTed to /api/upload, extracted to text
+//     server-side, and referenced from /api/chat by id.
+// So the document side is consistently `doc*` here and in index.html.
 const attachButton = document.getElementById('attach');
 const fileInput = document.getElementById('file-input');
 const attachmentBar = document.getElementById('attachments');
 const attachError = document.getElementById('attach-error');
+const docAttachButton = document.getElementById('attach-button');
+const docFileInput = document.getElementById('doc-file-input');
+const docBar = document.getElementById('file-attachments');
+const docError = document.getElementById('file-attach-error');
+const dropOverlay = document.getElementById('drop-overlay');
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -70,12 +86,20 @@ const limits = {
 let staged = [];
 let nextAttachmentId = 1;
 
+// Files the server has accepted and extracted, as { id, name, kind, chars }.
+// The bytes themselves never come back here — only an id and its metadata.
+let attached = [];
+// Document caps join the image caps in the same `limits` object above — the
+// key names are disjoint and /api/config overwrites both at boot.
+Object.assign(limits, { maxUploadFiles: 5, maxUploadBytes: 10 * 1024 * 1024, allowedExtensions: [] });
+
 function setBusy(next) {
   busy = next;
   input.disabled = next;
   sendButton.disabled = next;
   for (const b of modeButtons) b.disabled = next;
   attachButton.disabled = next;
+  docAttachButton.disabled = next;
   if (!next) input.focus();
 }
 
@@ -243,9 +267,16 @@ function addMessage(text, who, images = []) {
     el.appendChild(strip);
   }
   if (text) {
-    const body = document.createElement('span');
-    body.textContent = text;
-    el.appendChild(body);
+    // Bot answers go through the LaTeX/code renderer (feat/files); the user's
+    // own text is inserted as a plain text node either way.
+    if (who === 'bot') {
+      renderRichText(el, text);
+      if (looksLikeLatex(text)) el.appendChild(buildTexDownload(text));
+    } else {
+      const body = document.createElement('span');
+      body.textContent = text;
+      el.appendChild(body);
+    }
   }
   thread.appendChild(el);
   thread.scrollTop = thread.scrollHeight;
@@ -275,6 +306,15 @@ function addSplash(text) {
   el.className = 'splash';
   el.innerHTML = `<span class="spinner"></span><span class="txt"></span>`;
   el.querySelector('.txt').textContent = text;
+  thread.appendChild(el);
+  thread.scrollTop = thread.scrollHeight;
+  return el;
+}
+
+function addNote(text) {
+  const el = document.createElement('div');
+  el.className = 'thread-note';
+  el.textContent = text;
   thread.appendChild(el);
   thread.scrollTop = thread.scrollHeight;
   return el;
@@ -354,6 +394,198 @@ function addImageCard(dataUrl, prompt, { mimeType = 'image/png', bytes = 0 } = {
   return card;
 }
 
+/* ------------------------------------------------------------------ LaTeX */
+
+/**
+ * Renders an answer into `el`. Literal text goes in as text nodes, so
+ * nothing a model writes can inject markup; only KaTeX's own output is ever
+ * inserted as HTML, and only after KaTeX has parsed it.
+ */
+function renderRichText(el, text) {
+  const katexReady = typeof window.katex !== 'undefined';
+  for (const seg of splitMath(text)) {
+    if (seg.type === 'code') {
+      const pre = document.createElement('pre');
+      pre.className = 'code-block';
+      pre.textContent = codeBody(seg.value);
+      el.appendChild(pre);
+    } else if (seg.type === 'math' && katexReady) {
+      const span = document.createElement('span');
+      span.className = seg.display ? 'math-display' : 'math-inline';
+      try {
+        window.katex.render(seg.value, span, { displayMode: seg.display, throwOnError: false });
+      } catch {
+        span.textContent = seg.display ? `$$${seg.value}$$` : `$${seg.value}$`;
+      }
+      el.appendChild(span);
+    } else if (seg.type === 'math') {
+      // KaTeX failed to load (offline /vendor mount, blocked asset): show
+      // the source rather than nothing.
+      el.appendChild(document.createTextNode(seg.display ? `$$${seg.value}$$` : `$${seg.value}$`));
+    } else {
+      el.appendChild(document.createTextNode(seg.value));
+    }
+  }
+}
+
+function buildTexDownload(text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg-actions';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'tex-download';
+  button.textContent = '⬇ Download as .tex';
+  button.title = 'LaTeX source only — this app does not compile PDFs.';
+  button.addEventListener('click', () => {
+    const blob = new Blob([toTexDocument(text)], { type: 'application/x-tex' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `council-answer-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.tex`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // Revoke on the next tick so the download has definitely started.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  wrap.appendChild(button);
+  return wrap;
+}
+
+/* ------------------------------------------------------------ attachments */
+
+function showDocError(message) {
+  docError.textContent = message;
+  docError.hidden = false;
+}
+
+function clearDocError() {
+  docError.hidden = true;
+  docError.textContent = '';
+}
+
+function formatDocBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function renderChips() {
+  docBar.textContent = '';
+  docBar.hidden = attached.length === 0;
+  for (const file of attached) {
+    const chip = document.createElement('span');
+    chip.className = 'file-chip';
+
+    const name = document.createElement('span');
+    name.className = 'file-chip-name';
+    name.textContent = file.name;
+    name.title = `${file.name} — ${formatDocBytes(file.bytes)}, ${file.chars.toLocaleString()} characters extracted`;
+
+    const meta = document.createElement('span');
+    meta.className = 'file-chip-meta';
+    meta.textContent = formatDocBytes(file.bytes);
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'file-chip-remove';
+    remove.textContent = '×';
+    remove.title = `Remove ${file.name}`;
+    remove.setAttribute('aria-label', `Remove ${file.name}`);
+    remove.addEventListener('click', () => detach(file.id));
+
+    chip.append(name, meta, remove);
+    docBar.appendChild(chip);
+  }
+}
+
+function addPendingChip(count) {
+  const chip = document.createElement('span');
+  chip.className = 'file-chip pending';
+  chip.textContent = `Uploading ${count} file${count === 1 ? '' : 's'}…`;
+  docBar.hidden = false;
+  docBar.appendChild(chip);
+  return chip;
+}
+
+async function detach(id) {
+  attached = attached.filter((f) => f.id !== id);
+  renderChips();
+  // Best-effort: the server sweeps it on TTL anyway.
+  fetch(`/api/uploads/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList ?? []);
+  if (files.length === 0) return;
+  clearDocError();
+
+  if (attached.length + files.length > limits.maxUploadFiles) {
+    showDocError(
+      `You can attach at most ${limits.maxUploadFiles} files to a question (${attached.length} already attached).`,
+    );
+    return;
+  }
+  const tooBig = files.find((f) => f.size > limits.maxUploadBytes);
+  if (tooBig) {
+    showDocError(`"${tooBig.name}" is ${formatDocBytes(tooBig.size)} — the limit is ${formatDocBytes(limits.maxUploadBytes)}.`);
+    return;
+  }
+
+  const pending = addPendingChip(files.length);
+  const body = new FormData();
+  for (const file of files) body.append('files', file, file.name);
+
+  try {
+    const res = await fetch('/api/upload', { method: 'POST', body });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showDocError(payload.message || `Upload failed (HTTP ${res.status}).`);
+      return;
+    }
+    attached = attached.concat(payload.uploads ?? []);
+  } catch (err) {
+    showDocError(`Upload failed: ${err?.message ?? err}`);
+  } finally {
+    pending.remove();
+    renderChips();
+  }
+}
+
+docAttachButton.addEventListener('click', () => docFileInput.click());
+docFileInput.addEventListener('change', async () => {
+  await uploadFiles(docFileInput.files);
+  docFileInput.value = '';
+});
+
+// Drag/drop over the whole page. dragenter/dragleave fire for every child
+// element, so count depth rather than toggling on each event.
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+  e.preventDefault();
+  dragDepth += 1;
+  dropOverlay.hidden = false;
+});
+window.addEventListener('dragover', (e) => {
+  if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
+  e.preventDefault();
+});
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.hidden = true;
+});
+window.addEventListener('drop', async (e) => {
+  if (!e.dataTransfer?.files?.length) return;
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.hidden = true;
+  if (busy) return;
+  await uploadFiles(e.dataTransfer.files);
+});
+
+/* ------------------------------------------------------------------- chat */
+
 composer.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (busy) return;
@@ -365,24 +597,30 @@ composer.addEventListener('submit', async (e) => {
   const wantsImage = Boolean(slash) || mode === 'image';
   const text = slash ? raw.slice(slash[0].length).trim() : raw;
 
-  // Staged images are a Council-mode affordance — the image GENERATOR takes a
-  // prompt, not a reference picture — so they are ignored (and left staged)
-  // when this turn is an image request.
+  // Staged images and uploaded documents are Council-mode affordances — the
+  // image GENERATOR takes a prompt, not references — so both are ignored (and
+  // left staged) when this turn is an image request.
   const images = wantsImage ? [] : staged.map((s) => s.dataUrl);
-  // An image on its own is a legitimate council question; text on its own
-  // always was. An image request always needs its prompt.
-  if (!text && images.length === 0) return;
+  const uploadIds = wantsImage ? [] : attached.map((f) => f.id);
+  const sentNames = wantsImage ? [] : attached.map((f) => f.name);
+  // An image or a document on its own is a legitimate council question; text
+  // on its own always was. An image request always needs its prompt.
+  if (!text && images.length === 0 && uploadIds.length === 0) return;
 
   input.value = '';
   if (!wantsImage) {
     staged = [];
+    attached = [];
     renderAttachments();
+    renderChips();
     clearAttachError();
+    clearDocError();
   }
   addMessage(raw, 'user', images);
+  if (sentNames.length > 0) addNote(`Attached: ${sentNames.join(', ')}`);
   setBusy(true);
   try {
-    await (wantsImage ? runImage(text) : runChat(text, images));
+    await (wantsImage ? runImage(text) : runChat(text, images, uploadIds));
   } catch (err) {
     addMessage(
       wantsImage
@@ -423,7 +661,7 @@ async function runImage(prompt) {
 
 // MERGE NOTE: the request body follows the server's absent-key convention —
 // only the keys this turn actually uses are sent.
-async function runChat(message, images = []) {
+async function runChat(message, images = [], uploadIds = []) {
   const splash = addSplash('Thinking…');
   let agentLog = null;
 
@@ -436,6 +674,7 @@ async function runChat(message, images = []) {
         ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
         : {}),
       ...(images.length > 0 ? { images } : {}),
+      ...(uploadIds.length > 0 ? { uploadIds } : {}),
     }),
   });
 
@@ -448,8 +687,18 @@ async function runChat(message, images = []) {
         : body.message;
     splash.querySelector('.txt').textContent = detail || `Something went wrong (HTTP ${res.status}).`;
     splash.querySelector('.spinner').style.display = 'none';
+    // An expired/unknown attachment can never succeed on retry — clear the
+    // stale chips so the next send isn't rejected for the same reason.
+    if (body.error === 'unknown_upload') {
+      attached = [];
+      renderChips();
+    }
     return;
   }
+
+  // The question went through, so the chips have been consumed.
+  attached = [];
+  renderChips();
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -476,6 +725,16 @@ async function runChat(message, images = []) {
       splash.querySelector('.txt').textContent = evt.message;
     } else if (evt.type === 'vision') {
       addVisionNote(evt);
+      thread.appendChild(splash); // keep the live splash at the bottom
+    } else if (evt.type === 'attachments') {
+      const cut = evt.files.filter((f) => f.truncated);
+      if (cut.length > 0) {
+        addNote(
+          `Prompt budget is ${evt.budgetChars.toLocaleString()} characters, so ${cut
+            .map((f) => `${f.name} (${f.includedChars.toLocaleString()} of ${f.chars.toLocaleString()} chars)`)
+            .join(', ')} ${cut.length === 1 ? 'was' : 'were'} truncated. Ask about a narrower part for the full text.`,
+        );
+      }
       thread.appendChild(splash); // keep the live splash at the bottom
     } else if (evt.type === 'agent') {
       if (!agentLog) agentLog = addAgentLog();
@@ -539,6 +798,12 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
     if (Array.isArray(cfg.vision.acceptedTypes)) {
       fileInput.accept = cfg.vision.acceptedTypes.join(',');
     }
+  }
+  if (cfg.maxUploadFiles) limits.maxUploadFiles = cfg.maxUploadFiles;
+  if (cfg.maxUploadBytes) limits.maxUploadBytes = cfg.maxUploadBytes;
+  if (Array.isArray(cfg.allowedExtensions)) {
+    limits.allowedExtensions = cfg.allowedExtensions;
+    docFileInput.accept = cfg.allowedExtensions.map((e) => `.${e}`).join(',');
   }
 }).catch(() => {});
 

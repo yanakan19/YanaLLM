@@ -6,6 +6,10 @@
 <title>YanaFreeLLM Council</title>
 <link rel="stylesheet" href="style.css" />
 <link rel="stylesheet" href="vendor/prism/prism-theme.css" />
+<!-- KaTeX is served from this app's own /vendor mount (see server/index.js),
+     not a CDN: no third-party origin, and it works on a locked-down network. -->
+<link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+<script defer src="/vendor/katex/katex.min.js"></script>
 </head>
 <body>
   <div class="app">
@@ -23,6 +27,8 @@
 
     <div id="attachments" class="attachments" hidden></div>
     <div id="attach-error" class="attach-error" hidden role="alert"></div>
+    <div id="file-attachments" class="attachments" hidden></div>
+    <div id="file-attach-error" class="attach-error" role="alert" hidden></div>
 
     <form id="composer" class="composer">
       <div class="composer-row code-controls">
@@ -46,17 +52,32 @@
         <button id="attach" type="button" class="attach-btn" title="Attach an image" aria-label="Attach an image">
           🖼
         </button>
+        <!-- DOCUMENT attachments (feat/files): uploaded to /api/upload and
+             extracted to text server-side. Distinct from the IMAGE attach
+             button above, which sends pixels inline — see the merge note in
+             app.js. Hence the doc-* ids. -->
+        <button type="button" id="attach-button" class="attach-button" title="Attach files" aria-label="Attach files">📎</button>
+        <input id="doc-file-input" type="file" multiple hidden />
         <input id="input" type="text" placeholder="Ask something…" autocomplete="off" />
         <button type="submit">Send</button>
       </div>
     </form>
+    <div class="composer-hint">Drop files anywhere on this page to attach them.</div>
   </div>
+
+  <div id="drop-overlay" class="drop-overlay" hidden><span>Drop files to attach</span></div>
 
   <!-- Prism is vendored locally (see scripts/vendor-prism.mjs), not pulled
        from a CDN — the deploy may sit behind an egress policy. -->
   <script>window.Prism = window.Prism || {}; window.Prism.manual = true;</script>
   <script src="vendor/prism/prism.js"></script>
   <script src="codeview.js"></script>
-  <script src="app.js"></script>
+
+  <!-- type="module" so app.js can import the LaTeX helpers in latex.js, which
+       are unit-tested in Node. Module scripts are deferred, so the classic
+       scripts above (KaTeX, Prism, codeview.js) have all run by the time this
+       one does — which is why app.js may rely on window.Prism/window.katex/
+       window.CouncilCode being present. -->
+  <script type="module" src="app.js"></script>
 </body>
 </html>

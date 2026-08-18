@@ -43,6 +43,55 @@ describe('validateChatRequest', () => {
   });
 });
 
+describe('validateChatRequest — uploadIds', () => {
+  const ok = (body) => validateChatRequest(body);
+
+  // ABSENT-KEY convention: no `uploadIds: []` on a request that carried none.
+  it('leaves the key absent when no attachments were supplied', () => {
+    expect(ok({ message: 'hi' })).toEqual({ message: 'hi' });
+    expect(ok({ message: 'hi', uploadIds: [] })).toEqual({ message: 'hi' });
+    expect(ok({ message: 'hi', uploadIds: null })).toEqual({ message: 'hi' });
+    expect(ok({ message: 'hi', uploadIds: ['  ', ''] })).toEqual({ message: 'hi' });
+  });
+
+  it('accepts an array of ids and trims them', () => {
+    expect(ok({ message: 'hi', uploadIds: [' up_1 ', 'up_2'] }).uploadIds).toEqual(['up_1', 'up_2']);
+  });
+
+  it('drops blank entries rather than passing them to the store', () => {
+    expect(ok({ message: 'hi', uploadIds: ['up_1', '', '   '] }).uploadIds).toEqual(['up_1']);
+  });
+
+  it('rejects a non-array uploadIds', () => {
+    for (const value of ['up_1', 42, { id: 'up_1' }]) {
+      expect(err({ message: 'hi', uploadIds: value }).status).toBe(400);
+      expect(err({ message: 'hi', uploadIds: value }).body.error).toBe('invalid_upload_ids');
+    }
+  });
+
+  it('rejects an array holding a non-string', () => {
+    expect(err({ message: 'hi', uploadIds: ['up_1', 7] }).body.error).toBe('invalid_upload_ids');
+  });
+
+  it('rejects more attachments than the per-question cap', () => {
+    const e = err({ message: 'hi', uploadIds: ['a', 'b', 'c', 'd', 'e', 'f'] });
+    expect(e.status).toBe(413);
+    expect(e.body.error).toBe('too_many_uploads');
+  });
+
+  it('accepts exactly the cap', () => {
+    expect(ok({ message: 'hi', uploadIds: ['a', 'b', 'c', 'd', 'e'] }).error).toBeUndefined();
+  });
+
+  it('rejects the same id twice, which would duplicate the file in the prompt', () => {
+    expect(err({ message: 'hi', uploadIds: ['up_1', 'up_1'] }).body.error).toBe('duplicate_upload_ids');
+  });
+
+  it('validates the message before the attachments', () => {
+    expect(err({ message: '', uploadIds: 'nonsense' }).body.error).toBe('empty_message');
+  });
+});
+
 describe('validateChatRequest — images', () => {
   const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==';
 

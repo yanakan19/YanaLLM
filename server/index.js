@@ -1,13 +1,15 @@
 import 'dotenv/config';
 import express from 'express';
+import multer from 'multer';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { runCouncil } from './council.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
 import { probeRouter, listModels } from './freellmapiClient.js';
-import { assembleCouncilContext } from './contextAssembly.js';
+import { assembleCouncilContext, allocateContextBudget } from './contextAssembly.js';
 import { generateImage, describeImageFailure } from './imageClient.js';
 import {
   CODE_LANGUAGE_IDS,
@@ -27,8 +29,12 @@ import {
   MAX_IMAGES_PER_MESSAGE,
   ALLOWED_IMAGE_MIME_TYPES,
 } from './vision.js';
+import { createUploadStore, UPLOAD_TTL_MS } from './uploadStore.js';
+import { extractText, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from './fileExtract.js';
+import { buildAttachmentContext, MAX_ATTACHMENT_PROMPT_CHARS } from './promptAttachments.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
 const PORT = Number(process.env.PORT) || 4000;
 
 // A council question fans out to every configured model, so an oversized
@@ -51,18 +57,43 @@ const MAX_IMAGE_PROMPT_CHARS = Number(process.env.MAX_IMAGE_PROMPT_CHARS) || 100
 const IMAGE_RATE_LIMIT_WINDOW_MS = Number(process.env.IMAGE_RATE_LIMIT_WINDOW_MS) || 300_000;
 const IMAGE_RATE_LIMIT_MAX = Number(process.env.IMAGE_RATE_LIMIT_MAX) || 3;
 
+// Uploads get their own bucket, and a looser one: an upload costs a PDF
+// parse, not 28 upstream model calls, and attaching a handful of files to
+// one question must not eat the allowance for asking the question.
+const UPLOAD_RATE_LIMIT_MAX = Number(process.env.UPLOAD_RATE_LIMIT_MAX) || 30;
+
 const chatLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
 const imageLimiter = createRateLimiter({ windowMs: IMAGE_RATE_LIMIT_WINDOW_MS, max: IMAGE_RATE_LIMIT_MAX });
+const uploadLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: UPLOAD_RATE_LIMIT_MAX });
 
 /**
- * Test seam: empty both limiters' buckets. The limiters are module-level
+ * Test seam: empty EVERY limiter's bucket. The limiters are module-level
  * singletons, so without this one test's requests count against the next
  * one's allowance. Same role as resetRouterHealthCache below.
+ *
+ * MERGE NOTE: this is deliberately the ONE reset function — two feature
+ * branches each exported their own covering only the limiters they knew
+ * about, and a limiter left out of the reset causes cross-test bleed that
+ * surfaces much later as an unrelated flake. If you add a limiter, add it here.
  */
 export function resetRateLimiters() {
   chatLimiter.reset();
   imageLimiter.reset();
+  uploadLimiter.reset();
 }
+
+// Extracted text lives here, in memory, until its TTL elapses. See
+// server/uploadStore.js for why nothing is written to disk.
+export const uploadStore = createUploadStore();
+
+// multer with memoryStorage: files land in Buffers we extract from and drop,
+// never in a temp directory. The byte cap is enforced by multer as the parts
+// stream in, so an oversized upload is aborted mid-flight rather than after
+// 10MB+ has already been buffered.
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: MAX_UPLOAD_FILES, fields: 8, parts: MAX_UPLOAD_FILES + 8 },
+}).array('files', MAX_UPLOAD_FILES);
 
 // Behind a proxy (the Fly configs in deploy/fly put one in front), req.ip is
 // the proxy's address unless express is told to trust it — which would collapse
@@ -102,6 +133,23 @@ app.use((err, req, res, next) => {
 });
 
 app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// KaTeX is served from the installed package rather than a CDN, on purpose:
+// the browser then loads no third-party origin, the app keeps working on a
+// locked-down network or with an outbound egress policy, and the CSS, JS and
+// the ~60 font files can never drift apart from each other or disappear when
+// someone else's CDN has a bad day. It costs a static mount and ~4MB in the
+// image (katex is a prod dependency, so `npm ci --omit=dev` installs it).
+// Resolved via require.resolve so a hoisted or nested node_modules both work.
+try {
+  const katexDist = path.join(path.dirname(require.resolve('katex/package.json')), 'dist');
+  // Cached for a day but NOT `immutable`: these URLs carry no version or
+  // hash, so bumping the katex dependency has to be able to invalidate them.
+  app.use('/vendor/katex', express.static(katexDist, { maxAge: '1d' }));
+} catch (err) {
+  // Not fatal: the UI falls back to showing LaTeX as plain text.
+  console.warn('[server] katex assets not found, math will render unstyled:', err?.message ?? err);
+}
 
 let agentModelsCache = null;
 
@@ -234,12 +282,135 @@ app.get(
         maxImages: MAX_IMAGES_PER_MESSAGE,
         acceptedTypes: ALLOWED_IMAGE_MIME_TYPES,
       },
+      maxUploadBytes: MAX_UPLOAD_BYTES,
+      maxUploadFiles: MAX_UPLOAD_FILES,
+      uploadTtlMs: UPLOAD_TTL_MS,
+      allowedExtensions: ALLOWED_EXTENSIONS,
     });
   }),
 );
 
 export const CHAT_MODES = ['chat', 'code'];
 
+/** Maps an extraction error code onto the HTTP status it should surface as. */
+function uploadErrorStatus(code) {
+  if (code === 'file_too_large') return 413;
+  if (code === 'extraction_failed') return 422;
+  return 400;
+}
+
+// Accepts multipart/form-data with one or more parts named `files`.
+//
+// multipart rather than base64-in-JSON: base64 inflates every payload by a
+// third, and the JSON body cap here is 64kb — raising it to ~14MB to fit a
+// 10MB file would also raise it for /api/chat, handing every caller a much
+// bigger buffer to abuse. multipart keeps the two limits independent and
+// lets multer abort an oversized part mid-stream.
+app.post('/api/upload', (req, res, next) => {
+  const limit = uploadLimiter.hit(resolveClientIp(req, { trustProxy: TRUST_PROXY, clientIpHeader: CLIENT_IP_HEADER }));
+  res.setHeader('X-RateLimit-Limit', String(UPLOAD_RATE_LIMIT_MAX));
+  res.setHeader('X-RateLimit-Remaining', String(limit.remaining));
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    return res.status(429).json({
+      error: 'rate_limited',
+      message: `Too many uploads. Try again in ${limit.retryAfterSeconds}s.`,
+    });
+  }
+
+  uploadMiddleware(req, res, (err) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          error: 'file_too_large',
+          message: `Each file must be ${MAX_UPLOAD_BYTES} bytes or fewer.`,
+        });
+      }
+      if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_PART_COUNT') {
+        return res.status(413).json({
+          error: 'too_many_files',
+          message: `At most ${MAX_UPLOAD_FILES} files per upload.`,
+        });
+      }
+      if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+        return res.status(400).json({
+          error: 'unexpected_field',
+          message: `Send files in a form field named "files" (got "${err.field}").`,
+        });
+      }
+      return res.status(400).json({ error: 'invalid_upload', message: err.message });
+    }
+    if (err) return next(err);
+
+    return asyncRoute(handleUpload)(req, res, next);
+  });
+});
+
+async function handleUpload(req, res) {
+  const files = Array.isArray(req.files) ? req.files : [];
+  if (files.length === 0) {
+    return res.status(400).json({
+      error: 'no_files',
+      message: 'Attach at least one file in a multipart form field named "files".',
+    });
+  }
+  if (files.length > MAX_UPLOAD_FILES) {
+    return res
+      .status(413)
+      .json({ error: 'too_many_files', message: `At most ${MAX_UPLOAD_FILES} files per upload.` });
+  }
+
+  // All-or-nothing, in two passes: extract everything first, and only touch
+  // the store once every file has passed. Storing as we go would leave the
+  // accepted half of a rejected batch sitting in memory under ids the client
+  // never receives — invisible, unreferenced, and alive until its TTL.
+  //
+  // Extraction is sequential rather than parallel because a PDF parse is
+  // CPU-bound and this single process also has council runs to serve.
+  const extracted = [];
+  for (const file of files) {
+    const result = await extractText({ buffer: file.buffer, filename: file.originalname });
+    if (result.error) {
+      return res
+        .status(uploadErrorStatus(result.error.code))
+        .json({ error: result.error.code, message: result.error.message });
+    }
+    extracted.push(result);
+  }
+
+  const uploads = extracted.map((file) =>
+    uploadStore.put({
+      name: file.name,
+      kind: file.kind,
+      bytes: file.bytes,
+      text: file.text,
+      fence: file.fence,
+    }),
+  );
+
+  return res.status(201).json({ uploads });
+}
+
+app.get('/api/uploads/:id', (req, res) => {
+  const entry = uploadStore.get(req.params.id);
+  if (!entry) {
+    return res.status(404).json({
+      error: 'unknown_upload',
+      message: `No upload ${req.params.id} — it may have expired (uploads live ${Math.round(UPLOAD_TTL_MS / 60000)} minutes).`,
+    });
+  }
+  res.json(uploadStore.describe(entry));
+});
+
+app.delete('/api/uploads/:id', (req, res) => {
+  const removed = uploadStore.remove(req.params.id);
+  if (!removed) {
+    return res.status(404).json({ error: 'unknown_upload', message: `No upload ${req.params.id}.` });
+  }
+  res.status(204).end();
+});
+
+/**
 /**
  * Validates an /api/chat body. Returns `{ message, ...optional }`, or
  * `{ error: { status, body } }` describing the 4xx to send — kept pure so it
@@ -253,6 +424,10 @@ export const CHAT_MODES = ['chat', 'code'];
  * field follows this, which is why the original exact-shape `toEqual`
  * assertions in tests/validateChatRequest.test.js still pass untouched. If you
  * add a field here, keep it absent by default.
+ *
+ * `uploadIds`: only the *shape* is checked here; whether each id still
+ * resolves is a question for the store, which this function deliberately
+ * does not reach into so it stays pure.
  */
 export function validateChatRequest(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -341,9 +516,41 @@ export function validateChatRequest(body) {
     language = canonical;
   }
 
-  // Absent-key optional: a plain chat request still validates to exactly
-  // `{ message }`, so nothing downstream (or in the existing tests) sees a
-  // shape change. Only a code request grows the extra keys.
+  // --- attachments ---------------------------------------------------------
+  // MERGE NOTE: adapted from feat/files, which returned `uploadIds: []` on
+  // every request. Under the absent-key convention documented above the key
+  // only appears when ids were actually supplied — callers downstream use
+  // `validated.uploadIds ?? []`.
+  const rawIds = body.uploadIds;
+  const invalidIds = {
+    error: {
+      status: 400,
+      body: { error: 'invalid_upload_ids', message: 'uploadIds must be an array of upload id strings.' },
+    },
+  };
+  if (rawIds !== undefined && rawIds !== null && !Array.isArray(rawIds)) return invalidIds;
+  const uploadIds = (rawIds ?? []).map((id) => (typeof id === 'string' ? id.trim() : id)).filter((id) => id !== '');
+  if (uploadIds.some((id) => typeof id !== 'string')) return invalidIds;
+  if (uploadIds.length > MAX_UPLOAD_FILES) {
+    return {
+      error: {
+        status: 413,
+        body: {
+          error: 'too_many_uploads',
+          message: `At most ${MAX_UPLOAD_FILES} files can be attached to one question (got ${uploadIds.length}).`,
+        },
+      },
+    };
+  }
+  if (new Set(uploadIds).size !== uploadIds.length) {
+    return {
+      error: {
+        status: 400,
+        body: { error: 'duplicate_upload_ids', message: 'The same file was attached more than once.' },
+      },
+    };
+  }
+
   // --- assemble (absent-key: only supplied/activated fields appear) --------
   return {
     // An image with no text is a legitimate question; substitute a prompt so
@@ -351,6 +558,7 @@ export function validateChatRequest(body) {
     message: trimmed || (images.length > 0 ? DEFAULT_IMAGE_PROMPT : trimmed),
     ...(mode === 'code' ? { mode, language } : {}),
     ...(images.length > 0 ? { images } : {}),
+    ...(uploadIds.length > 0 ? { uploadIds } : {}),
   };
 }
 
@@ -424,6 +632,29 @@ app.post(
       };
     }
 
+    // Resolve attachments before the stream opens: an expired id must be a
+    // clean 400 the UI can act on, not an `error` event mid-stream after the
+    // user has already watched a spinner.
+    const attachedFiles = [];
+    for (const id of validated.uploadIds ?? []) {
+      const entry = uploadStore.get(id);
+      if (!entry) {
+        return res.status(400).json({
+          error: 'unknown_upload',
+          message: `Attachment ${id} is no longer available — uploads expire after ${Math.round(UPLOAD_TTL_MS / 60000)} minutes. Re-attach the file and ask again.`,
+        });
+      }
+      attachedFiles.push(entry);
+    }
+    // Decide each context source's share of the SHARED budget before any of
+    // them builds anything, so a source truncates its own text with its own
+    // marker rather than being cut blind by assembleCouncilContext later. Each
+    // source's own cap still applies as a ceiling — this can only shrink it.
+    const contextShares = allocateContextBudget([attachedFiles.length > 0 && 'attachments']);
+    const attachments = buildAttachmentContext(attachedFiles, {
+      budgetChars: Math.min(MAX_ATTACHMENT_PROMPT_CHARS, contextShares.attachments ?? MAX_ATTACHMENT_PROMPT_CHARS),
+    });
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -439,6 +670,34 @@ app.post(
       if (clientGone || res.writableEnded) return;
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     };
+
+    // ── SSE EVENT TAXONOMY ───────────────────────────────────────────────
+    // Two patterns live here on purpose, and both are correct. Do not "unify"
+    // them.
+    //
+    //   1. PRE-`status` PROGRESS/PROVENANCE events — `attachments` (here),
+    //      `vision`, `sources`, `workspace`. They say what went INTO the
+    //      prompt, and they must reach the user WHILE the council is still
+    //      running: "your 80-page PDF was truncated" is only actionable if it
+    //      arrives before the answer, not after.
+    //
+    //   2. STRUCTURED OUTPUT attached to the existing `result` event — code
+    //      mode's parsed `result.code` blocks. That is derived FROM the
+    //      winning answer, so it cannot exist until the answer does, and it
+    //      belongs to the result rather than being a separate arrival.
+    //
+    // The test: does it describe the input (own event, emitted early) or the
+    // output (payload on `result`)? See README "SSE events".
+    if (attachments.files.length > 0) {
+      send({
+        type: 'attachments',
+        files: attachments.files,
+        totalChars: attachments.totalChars,
+        includedChars: attachments.includedChars,
+        budgetChars: attachments.budgetChars,
+        truncated: attachments.truncated,
+      });
+    }
 
     try {
       // Tell the UI up front that the panel shrank and on what evidence, so a
@@ -458,6 +717,7 @@ app.post(
           systemPrompt: buildCodeSystemPrompt(validated.language),
           extraContext: buildCodeContext(validated.language),
         },
+        attachments.context && { source: 'attachments', extraContext: attachments.context },
       ]);
 
       const result = await runCouncil({

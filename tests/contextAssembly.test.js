@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { assembleCouncilContext, SOURCE_PRIORITY, CONTEXT_BUDGET_CHARS } from '../server/contextAssembly.js';
+import {
+  assembleCouncilContext,
+  allocateContextBudget,
+  SOURCE_PRIORITY,
+  CONTEXT_BUDGET_CHARS,
+} from '../server/contextAssembly.js';
 
 const ctx = (source, extraContext, systemPrompt) => ({ source, extraContext, systemPrompt });
 
@@ -134,5 +139,38 @@ describe('assembleCouncilContext — budget arbitration', () => {
 
   it('defaults to a budget generous enough for the real per-feature caps', () => {
     expect(CONTEXT_BUDGET_CHARS).toBeGreaterThanOrEqual(12_000);
+  });
+});
+
+describe('allocateContextBudget', () => {
+  it('returns nothing when no source is active', () => {
+    expect(allocateContextBudget([])).toEqual({});
+    expect(allocateContextBudget([false, null, undefined])).toEqual({});
+  });
+
+  it('splits the budget evenly between the active sources', () => {
+    const one = allocateContextBudget(['attachments'], { budgetChars: 24_000 });
+    const two = allocateContextBudget(['attachments', 'web'], { budgetChars: 24_000 });
+    expect(two.attachments).toBeLessThan(one.attachments);
+    expect(two.attachments).toBe(two.web);
+  });
+
+  // The reason this function exists: a source handed the whole budget for its
+  // TEXT still has headers to add, and would then be truncated a second time —
+  // destroying its own, more informative truncation marker.
+  it('leaves each source headroom for its own framing', () => {
+    const share = allocateContextBudget(['attachments'], { budgetChars: 24_000 }).attachments;
+    expect(share).toBeLessThan(24_000);
+    const built = 'x'.repeat(share) + 'HEADER'.repeat(100);
+    expect(assembleCouncilContext([ctx('attachments', built)], { budgetChars: 24_000 }).budget.truncated).toBe(false);
+  });
+
+  it('de-duplicates and ignores falsy entries', () => {
+    expect(Object.keys(allocateContextBudget(['web', 'web', false]))).toEqual(['web']);
+  });
+
+  it('never allocates a share so small it is useless', () => {
+    const shares = allocateContextBudget(['a', 'b', 'c', 'd'], { budgetChars: 100 });
+    for (const v of Object.values(shares)) expect(v).toBeGreaterThanOrEqual(500);
   });
 });

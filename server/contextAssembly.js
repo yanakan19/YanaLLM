@@ -45,6 +45,37 @@ function priorityOf(source) {
   return i === -1 ? SOURCE_PRIORITY.length : i;
 }
 
+/**
+ * Headroom left to each section for its own framing — the "### Attached file 1
+ * of 3" headers, fence markers and instruction lines a source wraps around the
+ * text it was given a budget for. Without it a source handed the full budget
+ * for its TEXT emits a block slightly over budget and gets truncated a second
+ * time by assembleCouncilContext, cutting off the source's own, more
+ * informative "[truncated: showing the first N chars]" marker.
+ */
+const SECTION_FRAMING_RESERVE = 1500;
+
+/**
+ * How many characters of TEXT each active source may build, decided BEFORE any
+ * of them does the work. `assembleCouncilContext` is the backstop that enforces
+ * the total; this is what stops a source from spending effort extracting text
+ * that would only be thrown away, and — more importantly — what lets each
+ * source apply its OWN truncation, with its own marker, rather than being
+ * blindly cut mid-sentence here.
+ *
+ * Pass the sources that will actually contribute, e.g. `['attachments', 'web']`.
+ * Sources whose context is a short fixed directive (code mode) do not need an
+ * allowance and should be left out; the total check still covers them.
+ *
+ * @returns {Record<string, number>} source → character allowance
+ */
+export function allocateContextBudget(sources, { budgetChars = CONTEXT_BUDGET_CHARS } = {}) {
+  const active = [...new Set((sources ?? []).filter(Boolean))];
+  if (active.length === 0) return {};
+  const share = Math.max(500, Math.floor(budgetChars / active.length) - SECTION_FRAMING_RESERVE);
+  return Object.fromEntries(active.map((s) => [s, share]));
+}
+
 const TRUNCATION_MARKER = '\n\n[… truncated to fit the shared context budget]';
 
 /**
