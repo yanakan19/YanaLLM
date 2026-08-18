@@ -152,3 +152,132 @@ body {
 }
 .composer button:disabled { opacity: 0.5; cursor: default; }
 .composer input:disabled { opacity: 0.6; cursor: default; }
+
+/* ---------------------------------------------------- file attachments */
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 2px 0;
+}
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: 0.78rem;
+}
+.file-chip.pending { color: var(--muted); font-style: italic; padding-right: 10px; }
+.file-chip-name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-chip-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+.file-chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 4px;
+  border-radius: 999px;
+}
+.file-chip-remove:hover { color: var(--text); background: var(--border); }
+
+.attach-error {
+  margin: 8px 2px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid #5a3535;
+  background: #2a1c1c;
+  color: #f0b3b3;
+  font-size: 0.82rem;
+}
+
+.attach-button {
+  flex: 0 0 auto;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 1.05rem;
+  cursor: pointer;
+}
+.attach-button:hover:not(:disabled) { border-color: var(--accent); }
+.attach-button:disabled { opacity: 0.5; cursor: default; }
+
+.composer-hint {
+  color: var(--muted);
+  font-size: 0.72rem;
+  padding: 6px 4px 0;
+  text-align: center;
+}
+
+.thread-note {
+  align-self: flex-start;
+  max-width: 85%;
+  color: var(--muted);
+  font-size: 0.78rem;
+  padding: 4px 6px;
+  border-left: 2px solid var(--border);
+}
+
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(18, 16, 26, 0.85);
+  border: 3px dashed var(--accent);
+  color: var(--accent);
+  font-size: 1.2rem;
+  font-weight: 600;
+  pointer-events: none;
+}
+.drop-overlay[hidden] { display: none; }
+
+/* ------------------------------------------------------ answer rendering */
+
+.msg .code-block {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* KaTeX display math is a block; keep it from bleeding out of a bubble. */
+.msg .math-display {
+  display: block;
+  margin: 10px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.msg .math-inline { white-space: normal; }
+
+.msg-actions { margin-top: 10px; }
+.tex-download {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-2);
+  background: transparent;
+  color: var(--accent-2);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.tex-download:hover { background: var(--accent-2); color: #17231f; }

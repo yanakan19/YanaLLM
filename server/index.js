@@ -1,14 +1,20 @@
 import 'dotenv/config';
 import express from 'express';
+import multer from 'multer';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { runCouncil } from './council.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
 import { probeRouter } from './freellmapiClient.js';
+import { createUploadStore, UPLOAD_TTL_MS } from './uploadStore.js';
+import { extractText, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from './fileExtract.js';
+import { buildAttachmentContext, MAX_ATTACHMENT_PROMPT_CHARS } from './promptAttachments.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
 const PORT = Number(process.env.PORT) || 4000;
 
 // A council question fans out to every configured model, so an oversized
@@ -18,7 +24,26 @@ const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '64kb';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 10;
 
+// Uploads get their own bucket, and a looser one: an upload costs a PDF
+// parse, not 28 upstream model calls, and attaching a handful of files to
+// one question must not eat the allowance for asking the question.
+const UPLOAD_RATE_LIMIT_MAX = Number(process.env.UPLOAD_RATE_LIMIT_MAX) || 30;
+
 const chatLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
+const uploadLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: UPLOAD_RATE_LIMIT_MAX });
+
+// Extracted text lives here, in memory, until its TTL elapses. See
+// server/uploadStore.js for why nothing is written to disk.
+export const uploadStore = createUploadStore();
+
+// multer with memoryStorage: files land in Buffers we extract from and drop,
+// never in a temp directory. The byte cap is enforced by multer as the parts
+// stream in, so an oversized upload is aborted mid-flight rather than after
+// 10MB+ has already been buffered.
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: MAX_UPLOAD_FILES, fields: 8, parts: MAX_UPLOAD_FILES + 8 },
+}).array('files', MAX_UPLOAD_FILES);
 
 // Behind a proxy (the Fly configs in deploy/fly put one in front), req.ip is
 // the proxy's address unless express is told to trust it — which would collapse
@@ -58,6 +83,23 @@ app.use((err, req, res, next) => {
 });
 
 app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// KaTeX is served from the installed package rather than a CDN, on purpose:
+// the browser then loads no third-party origin, the app keeps working on a
+// locked-down network or with an outbound egress policy, and the CSS, JS and
+// the ~60 font files can never drift apart from each other or disappear when
+// someone else's CDN has a bad day. It costs a static mount and ~4MB in the
+// image (katex is a prod dependency, so `npm ci --omit=dev` installs it).
+// Resolved via require.resolve so a hoisted or nested node_modules both work.
+try {
+  const katexDist = path.join(path.dirname(require.resolve('katex/package.json')), 'dist');
+  // Cached for a day but NOT `immutable`: these URLs carry no version or
+  // hash, so bumping the katex dependency has to be able to invalidate them.
+  app.use('/vendor/katex', express.static(katexDist, { maxAge: '1d' }));
+} catch (err) {
+  // Not fatal: the UI falls back to showing LaTeX as plain text.
+  console.warn('[server] katex assets not found, math will render unstyled:', err?.message ?? err);
+}
 
 let agentModelsCache = null;
 
@@ -172,14 +214,144 @@ app.get(
   '/api/config',
   asyncRoute(async (req, res) => {
     const models = await loadAgentModels();
-    res.json({ agentCount: models.length, configured: isConfigured(), maxMessageChars: MAX_MESSAGE_CHARS });
+    res.json({
+      agentCount: models.length,
+      configured: isConfigured(),
+      maxMessageChars: MAX_MESSAGE_CHARS,
+      maxUploadBytes: MAX_UPLOAD_BYTES,
+      maxUploadFiles: MAX_UPLOAD_FILES,
+      uploadTtlMs: UPLOAD_TTL_MS,
+      allowedExtensions: ALLOWED_EXTENSIONS,
+    });
   }),
 );
 
+/** Maps an extraction error code onto the HTTP status it should surface as. */
+function uploadErrorStatus(code) {
+  if (code === 'file_too_large') return 413;
+  if (code === 'extraction_failed') return 422;
+  return 400;
+}
+
+// Accepts multipart/form-data with one or more parts named `files`.
+//
+// multipart rather than base64-in-JSON: base64 inflates every payload by a
+// third, and the JSON body cap here is 64kb — raising it to ~14MB to fit a
+// 10MB file would also raise it for /api/chat, handing every caller a much
+// bigger buffer to abuse. multipart keeps the two limits independent and
+// lets multer abort an oversized part mid-stream.
+app.post('/api/upload', (req, res, next) => {
+  const limit = uploadLimiter.hit(resolveClientIp(req, { trustProxy: TRUST_PROXY, clientIpHeader: CLIENT_IP_HEADER }));
+  res.setHeader('X-RateLimit-Limit', String(UPLOAD_RATE_LIMIT_MAX));
+  res.setHeader('X-RateLimit-Remaining', String(limit.remaining));
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    return res.status(429).json({
+      error: 'rate_limited',
+      message: `Too many uploads. Try again in ${limit.retryAfterSeconds}s.`,
+    });
+  }
+
+  uploadMiddleware(req, res, (err) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          error: 'file_too_large',
+          message: `Each file must be ${MAX_UPLOAD_BYTES} bytes or fewer.`,
+        });
+      }
+      if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_PART_COUNT') {
+        return res.status(413).json({
+          error: 'too_many_files',
+          message: `At most ${MAX_UPLOAD_FILES} files per upload.`,
+        });
+      }
+      if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+        return res.status(400).json({
+          error: 'unexpected_field',
+          message: `Send files in a form field named "files" (got "${err.field}").`,
+        });
+      }
+      return res.status(400).json({ error: 'invalid_upload', message: err.message });
+    }
+    if (err) return next(err);
+
+    return asyncRoute(handleUpload)(req, res, next);
+  });
+});
+
+async function handleUpload(req, res) {
+  const files = Array.isArray(req.files) ? req.files : [];
+  if (files.length === 0) {
+    return res.status(400).json({
+      error: 'no_files',
+      message: 'Attach at least one file in a multipart form field named "files".',
+    });
+  }
+  if (files.length > MAX_UPLOAD_FILES) {
+    return res
+      .status(413)
+      .json({ error: 'too_many_files', message: `At most ${MAX_UPLOAD_FILES} files per upload.` });
+  }
+
+  // All-or-nothing, in two passes: extract everything first, and only touch
+  // the store once every file has passed. Storing as we go would leave the
+  // accepted half of a rejected batch sitting in memory under ids the client
+  // never receives — invisible, unreferenced, and alive until its TTL.
+  //
+  // Extraction is sequential rather than parallel because a PDF parse is
+  // CPU-bound and this single process also has council runs to serve.
+  const extracted = [];
+  for (const file of files) {
+    const result = await extractText({ buffer: file.buffer, filename: file.originalname });
+    if (result.error) {
+      return res
+        .status(uploadErrorStatus(result.error.code))
+        .json({ error: result.error.code, message: result.error.message });
+    }
+    extracted.push(result);
+  }
+
+  const uploads = extracted.map((file) =>
+    uploadStore.put({
+      name: file.name,
+      kind: file.kind,
+      bytes: file.bytes,
+      text: file.text,
+      fence: file.fence,
+    }),
+  );
+
+  return res.status(201).json({ uploads });
+}
+
+app.get('/api/uploads/:id', (req, res) => {
+  const entry = uploadStore.get(req.params.id);
+  if (!entry) {
+    return res.status(404).json({
+      error: 'unknown_upload',
+      message: `No upload ${req.params.id} — it may have expired (uploads live ${Math.round(UPLOAD_TTL_MS / 60000)} minutes).`,
+    });
+  }
+  res.json(uploadStore.describe(entry));
+});
+
+app.delete('/api/uploads/:id', (req, res) => {
+  const removed = uploadStore.remove(req.params.id);
+  if (!removed) {
+    return res.status(404).json({ error: 'unknown_upload', message: `No upload ${req.params.id}.` });
+  }
+  res.status(204).end();
+});
+
 /**
- * Validates an /api/chat body. Returns either `{ message }` or
+ * Validates an /api/chat body. Returns either `{ message, uploadIds }` or
  * `{ error: { status, body } }` describing the 4xx to send — kept pure so
  * it is unit-testable without a live server.
+ *
+ * Only the *shape* of `uploadIds` is checked here; whether each id still
+ * resolves is a question for the store, which this function deliberately
+ * does not reach into so it stays pure.
  */
 export function validateChatRequest(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -209,7 +381,46 @@ export function validateChatRequest(body) {
       },
     };
   }
-  return { message: trimmed };
+
+  const rawIds = body.uploadIds;
+  if (rawIds !== undefined && !Array.isArray(rawIds)) {
+    return {
+      error: {
+        status: 400,
+        body: { error: 'invalid_upload_ids', message: 'uploadIds must be an array of upload id strings.' },
+      },
+    };
+  }
+  const uploadIds = (rawIds ?? []).map((id) => (typeof id === 'string' ? id.trim() : id)).filter((id) => id !== '');
+  if (uploadIds.some((id) => typeof id !== 'string')) {
+    return {
+      error: {
+        status: 400,
+        body: { error: 'invalid_upload_ids', message: 'uploadIds must be an array of upload id strings.' },
+      },
+    };
+  }
+  if (uploadIds.length > MAX_UPLOAD_FILES) {
+    return {
+      error: {
+        status: 413,
+        body: {
+          error: 'too_many_uploads',
+          message: `At most ${MAX_UPLOAD_FILES} files can be attached to one question (got ${uploadIds.length}).`,
+        },
+      },
+    };
+  }
+  if (new Set(uploadIds).size !== uploadIds.length) {
+    return {
+      error: {
+        status: 400,
+        body: { error: 'duplicate_upload_ids', message: 'The same file was attached more than once.' },
+      },
+    };
+  }
+
+  return { message: trimmed, uploadIds };
 }
 
 app.post(
@@ -247,6 +458,22 @@ app.post(
         .json({ error: 'no_agents_configured', message: 'server/config/agents.json has no models listed.' });
     }
 
+    // Resolve attachments before the stream opens: an expired id must be a
+    // clean 400 the UI can act on, not an `error` event mid-stream after the
+    // user has already watched a spinner.
+    const attachedFiles = [];
+    for (const id of validated.uploadIds) {
+      const entry = uploadStore.get(id);
+      if (!entry) {
+        return res.status(400).json({
+          error: 'unknown_upload',
+          message: `Attachment ${id} is no longer available — uploads expire after ${Math.round(UPLOAD_TTL_MS / 60000)} minutes. Re-attach the file and ask again.`,
+        });
+      }
+      attachedFiles.push(entry);
+    }
+    const attachments = buildAttachmentContext(attachedFiles, { budgetChars: MAX_ATTACHMENT_PROMPT_CHARS });
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -263,10 +490,25 @@ app.post(
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     };
 
+    // Tell the UI what actually made it into the prompt before the council
+    // starts, so "your 80-page PDF was truncated" is visible while the user
+    // still has the chance to narrow the question.
+    if (attachments.files.length > 0) {
+      send({
+        type: 'attachments',
+        files: attachments.files,
+        totalChars: attachments.totalChars,
+        includedChars: attachments.includedChars,
+        budgetChars: attachments.budgetChars,
+        truncated: attachments.truncated,
+      });
+    }
+
     try {
       const result = await runCouncil({
         question: validated.message,
         config: { baseUrl, apiKey, models },
+        extraContext: attachments.context ?? undefined,
         onEvent: send,
       });
       send({ type: 'result', result });

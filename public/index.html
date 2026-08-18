@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>YanaFreeLLM Council</title>
 <link rel="stylesheet" href="style.css" />
+<!-- KaTeX is served from this app's own /vendor mount (see server/index.js),
+     not a CDN: no third-party origin, and it works on a locked-down network. -->
+<link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+<script defer src="/vendor/katex/katex.min.js"></script>
 </head>
 <body>
   <div class="app">
@@ -15,12 +19,23 @@
 
     <main id="thread" class="thread"></main>
 
+    <div id="attachments" class="attachments" hidden></div>
+    <div id="attach-error" class="attach-error" role="alert" hidden></div>
+
     <form id="composer" class="composer">
+      <button type="button" id="attach-button" class="attach-button" title="Attach files" aria-label="Attach files">📎</button>
+      <input id="file-input" type="file" multiple hidden />
       <input id="input" type="text" placeholder="Ask something…" autocomplete="off" />
       <button type="submit">Send</button>
     </form>
+    <div class="composer-hint">Drop files anywhere on this page to attach them.</div>
   </div>
 
-  <script src="app.js"></script>
+  <div id="drop-overlay" class="drop-overlay" hidden><span>Drop files to attach</span></div>
+
+  <!-- type="module" so app.js can import the LaTeX helpers in latex.js, which
+       are unit-tested in Node. Module scripts are deferred, and the classic
+       deferred KaTeX script above runs before this one. -->
+  <script type="module" src="app.js"></script>
 </body>
 </html>
