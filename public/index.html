@@ -18,6 +18,44 @@
       <div class="subtitle">Ask anything — up to 28 free models answer, and the best one wins.</div>
     </header>
 
+    <!-- feat/workspace: collapsed by default, so the plain chat experience is
+         unchanged for anyone who never opens it. -->
+    <details id="ws-panel" class="ws-panel">
+      <summary>Workspaces &amp; skills</summary>
+      <div class="ws-body">
+        <form id="ws-form" class="ws-form">
+          <input id="ws-url" type="url" placeholder="https://github.com/owner/repo" autocomplete="off" />
+          <button type="submit">Index repo</button>
+        </form>
+        <label class="ws-upload">
+          Or upload a .zip / .tar.gz
+          <input id="ws-file" type="file" accept=".zip,.tar,.tgz,.gz" />
+        </label>
+        <p id="ws-status" class="ws-status"></p>
+
+        <div class="ws-section">
+          <h3>Workspaces</h3>
+          <ul id="ws-list" class="ws-list"><li class="ws-empty">None yet.</li></ul>
+        </div>
+
+        <div class="ws-section">
+          <h3>Skills</h3>
+          <form id="skill-form" class="ws-form">
+            <input id="skill-name" type="text" placeholder="Skill name" maxlength="80" />
+            <input id="skill-desc" type="text" placeholder="What should this skill do?" maxlength="2000" />
+            <button type="submit">Distil</button>
+          </form>
+          <ul id="skill-list" class="ws-list"><li class="ws-empty">None yet.</li></ul>
+        </div>
+
+        <p class="ws-note">
+          Workspaces and skills live in memory only — a restart or redeploy loses them.
+          Retrieval is keyword matching, not semantic search. A skill is a saved prompt pack;
+          no model is trained or fine-tuned. This reads your code, it never runs it.
+        </p>
+      </div>
+    </details>
+
     <main id="thread" class="thread"></main>
 
     <div class="modes" role="group" aria-label="Mode">
@@ -76,6 +114,7 @@
   <script>window.Prism = window.Prism || {}; window.Prism.manual = true;</script>
   <script src="vendor/prism/prism.js"></script>
   <script src="codeview.js"></script>
+  <script src="workspaces.js"></script>
 
   <!-- type="module" so app.js can import the LaTeX helpers in latex.js, which
        are unit-tested in Node. Module scripts are deferred, so the classic

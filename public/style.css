@@ -550,3 +550,34 @@ body {
   cursor: pointer;
 }
 .tex-download:hover { background: var(--accent-2); color: #17231f; }
+/* feat/workspace: workspaces & skills panel */
+.ws-panel {
+  margin: 0 0 0.75rem;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+.ws-panel > summary {
+  cursor: pointer;
+  padding: 0.5rem 0.75rem;
+  font-weight: 600;
+  user-select: none;
+}
+.ws-body { padding: 0 0.75rem 0.75rem; display: grid; gap: 0.75rem; }
+.ws-form { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.ws-form input[type='url'],
+.ws-form input[type='text'] { flex: 1 1 12rem; min-width: 0; padding: 0.4rem 0.6rem; }
+.ws-upload { display: block; font-size: 0.85rem; opacity: 0.85; }
+.ws-status { margin: 0; min-height: 1.2em; font-size: 0.85rem; }
+.ws-status.ok { color: #2e7d32; }
+.ws-status.err { color: #c62828; }
+.ws-status.working { opacity: 0.75; }
+.ws-section h3 { margin: 0 0 0.35rem; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; }
+.ws-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; }
+.ws-list li { display: flex; align-items: center; gap: 0.5rem; }
+.ws-list label { display: flex; align-items: center; gap: 0.35rem; flex: 1; cursor: pointer; }
+.ws-empty { opacity: 0.55; font-style: italic; }
+.ws-del { border: none; background: none; cursor: pointer; opacity: 0.5; font-size: 0.9rem; }
+.ws-del:hover { opacity: 1; }
+.ws-note { margin: 0; font-size: 0.78rem; line-height: 1.45; opacity: 0.65; }
+.provenance ul { margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.85rem; }

@@ -364,6 +364,38 @@ function addRanking(result) {
   thread.scrollTop = thread.scrollHeight;
 }
 
+// feat/workspace: shows which files the answer was actually grounded in, and
+// says so when the budget cut some out. A grounded answer that hides its
+// sources is indistinguishable from a confident guess.
+function addProvenance(meta) {
+  const details = document.createElement('details');
+  details.className = 'ranking provenance';
+  const summary = document.createElement('summary');
+  const bits = [];
+  if (meta.workspace) {
+    bits.push(`Read ${meta.workspace.files.length} file(s) from ${meta.workspace.name}`);
+    if (meta.workspace.omittedFiles > 0) bits.push(`${meta.workspace.omittedFiles} more matched but did not fit`);
+  }
+  if (meta.skills?.length) bits.push(`${meta.skills.length} skill(s) applied`);
+  summary.textContent = bits.join(' · ');
+  details.appendChild(summary);
+
+  const ul = document.createElement('ul');
+  for (const f of meta.workspace?.files ?? []) {
+    const li = document.createElement('li');
+    li.textContent = `${f.path} (${f.chunks} excerpt${f.chunks === 1 ? '' : 's'})`;
+    ul.appendChild(li);
+  }
+  for (const s of meta.skills ?? []) {
+    const li = document.createElement('li');
+    li.textContent = `skill: ${s.name}`;
+    ul.appendChild(li);
+  }
+  details.appendChild(ul);
+  thread.appendChild(details);
+  thread.scrollTop = thread.scrollHeight;
+}
+
 function escapeAttr(s) {
   return String(s).replace(/"/g, '&quot;');
 }
@@ -741,6 +773,9 @@ async function runChat(message, images = [], uploadIds = []) {
       ...(images.length > 0 ? { images } : {}),
       ...(uploadIds.length > 0 ? { uploadIds } : {}),
       ...(useWeb ? { web: true } : {}),
+      // The workspace/skill picker lives entirely in workspaces.js and
+      // contributes optional keys — nothing selected, nothing sent.
+      ...(mode === 'chat' ? (window.YanaWorkspaces?.selection() ?? {}) : {}),
     }),
   });
 
@@ -811,6 +846,9 @@ async function runChat(message, images = [], uploadIds = []) {
       thread.scrollTop = thread.scrollHeight;
     } else if (evt.type === 'sources') {
       pendingSources = evt;
+    } else if (evt.type === 'workspace') {
+      addProvenance(evt);
+      thread.appendChild(splash); // keep the live splash at the bottom
     } else if (evt.type === 'result') {
       splash.remove();
       if (!evt.result.ok) {

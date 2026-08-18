@@ -33,6 +33,15 @@ import { createUploadStore, UPLOAD_TTL_MS } from './uploadStore.js';
 import { extractText, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from './fileExtract.js';
 import { buildAttachmentContext, MAX_ATTACHMENT_PROMPT_CHARS } from './promptAttachments.js';
 import { gatherWebContext, extractUrls, resolveSearchProvider, WEB_ACCESS_ENABLED } from './webRetrieval.js';
+import { registry } from './workspace/registry.js';
+// MERGE NOTE: feat/workspace and feat/files each export a MAX_UPLOAD_BYTES and
+// they mean DIFFERENT things — a workspace archive (repo tarball) versus a
+// single attached document. Aliased so neither silently becomes the other.
+import { ingestFromGitUrl, ingestFromArchive, MAX_UPLOAD_BYTES as MAX_WORKSPACE_ARCHIVE_BYTES } from './workspace/ingest.js';
+import { validateGitUrl } from './workspace/gitUrl.js';
+import { sniffArchiveKind } from './workspace/archive.js';
+import { buildChatAugmentation } from './workspace/chatContext.js';
+import { distillSkill, estimateSkillBytes, SKILL_LIMITS } from './workspace/skills.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -48,6 +57,11 @@ const MAX_MESSAGE_CHARS = Number(process.env.MAX_MESSAGE_CHARS) || 4000;
 const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '6mb';
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 10;
+const MAX_SKILLS_PER_CHAT = Number(process.env.MAX_SKILLS_PER_CHAT) || 4;
+
+// Ingesting a repo spawns a git process and holds a temp checkout, so it gets
+// its own, tighter bucket rather than sharing the council's.
+const INGEST_RATE_LIMIT_MAX = Number(process.env.INGEST_RATE_LIMIT_MAX) || 5;
 
 // Image generation gets its OWN caps, deliberately tighter than chat's.
 // A council run is ~28 cheap text calls that any provider can serve; an image
@@ -66,6 +80,10 @@ const UPLOAD_RATE_LIMIT_MAX = Number(process.env.UPLOAD_RATE_LIMIT_MAX) || 30;
 const chatLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
 const imageLimiter = createRateLimiter({ windowMs: IMAGE_RATE_LIMIT_WINDOW_MS, max: IMAGE_RATE_LIMIT_MAX });
 const uploadLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: UPLOAD_RATE_LIMIT_MAX });
+// /api/skill runs a full council round, so it draws on the same budget as chat
+// — a separate instance, but the same size, because the upstream cost is the same.
+const skillLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
+const ingestLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: INGEST_RATE_LIMIT_MAX });
 
 /**
  * Test seam: empty EVERY limiter's bucket. The limiters are module-level
@@ -78,9 +96,9 @@ const uploadLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: U
  * surfaces much later as an unrelated flake. If you add a limiter, add it here.
  */
 export function resetRateLimiters() {
-  chatLimiter.reset();
-  imageLimiter.reset();
-  uploadLimiter.reset();
+  for (const limiter of [chatLimiter, imageLimiter, uploadLimiter, skillLimiter, ingestLimiter]) {
+    limiter.reset?.();
+  }
 }
 
 // Extracted text lives here, in memory, until its TTL elapses. See
@@ -291,6 +309,14 @@ app.get(
       // say honestly which search provider is behind it.
       webEnabled: WEB_ACCESS_ENABLED,
       webSearchProvider: WEB_ACCESS_ENABLED ? resolveSearchProvider().provider : 'none',
+      workspacesEnabled: true,
+      // MERGE NOTE: feat/workspace called this `maxUploadBytes`, which is
+      // already taken by feat/files' per-DOCUMENT cap above and means something
+      // else entirely (a repo archive). Renamed so a UI reading either one
+      // cannot get the wrong number.
+      maxWorkspaceArchiveBytes: MAX_WORKSPACE_ARCHIVE_BYTES,
+      maxSkillsPerChat: MAX_SKILLS_PER_CHAT,
+      workspacesEphemeral: true,
     });
   }),
 );
@@ -567,6 +593,42 @@ export function validateChatRequest(body) {
     };
   }
 
+  // --- workspace & skills --------------------------------------------------
+  // Already absent-key on its own branch; unchanged here.
+  const { workspaceId, skillIds } = body;
+  if (workspaceId !== undefined) {
+    if (typeof workspaceId !== 'string' || !workspaceId.trim()) {
+      return {
+        error: { status: 400, body: { error: 'invalid_workspace_id', message: 'workspaceId must be a non-empty string.' } },
+      };
+    }
+    if (workspaceId.length > 128) {
+      return { error: { status: 400, body: { error: 'invalid_workspace_id', message: 'workspaceId is too long.' } } };
+    }
+  }
+
+  let normalisedSkillIds;
+  if (skillIds !== undefined) {
+    if (!Array.isArray(skillIds)) {
+      return { error: { status: 400, body: { error: 'invalid_skill_ids', message: 'skillIds must be an array of strings.' } } };
+    }
+    if (skillIds.length > MAX_SKILLS_PER_CHAT) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'too_many_skills',
+            message: `At most ${MAX_SKILLS_PER_CHAT} skills can be applied to one question.`,
+          },
+        },
+      };
+    }
+    if (!skillIds.every((sk) => typeof sk === 'string' && sk.trim() && sk.length <= 128)) {
+      return { error: { status: 400, body: { error: 'invalid_skill_ids', message: 'Every skillId must be a non-empty string.' } } };
+    }
+    normalisedSkillIds = [...new Set(skillIds)];
+  }
+
   // --- assemble (absent-key: only supplied/activated fields appear) --------
   return {
     // An image with no text is a legitimate question; substitute a prompt so
@@ -576,8 +638,249 @@ export function validateChatRequest(body) {
     ...(images.length > 0 ? { images } : {}),
     ...(uploadIds.length > 0 ? { uploadIds } : {}),
     ...(web === undefined ? {} : { web }),
+    ...(workspaceId === undefined ? {} : { workspaceId: workspaceId.trim() }),
+    ...(normalisedSkillIds === undefined ? {} : { skillIds: normalisedSkillIds }),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Workspaces & skills
+//
+// EVERYTHING HERE IS EPHEMERAL AND IN-MEMORY. A restart, a redeploy, or a Fly
+// machine move loses every workspace and every skill. That is a deliberate v1
+// choice, not an oversight — persisting them means persisting arbitrary cloned
+// third-party code, which is a much larger surface than this app wants.
+// ---------------------------------------------------------------------------
+
+function limited(limiter, req, res, what) {
+  const limit = limiter.hit(resolveClientIp(req, { trustProxy: TRUST_PROXY, clientIpHeader: CLIENT_IP_HEADER }));
+  res.setHeader('X-RateLimit-Limit', String(limiter.max));
+  res.setHeader('X-RateLimit-Remaining', String(limit.remaining));
+  if (limit.allowed) return null;
+  res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+  res.status(429).json({ error: 'rate_limited', message: `Too many ${what}. Try again in ${limit.retryAfterSeconds}s.` });
+  return limit;
+}
+
+function requireRouterConfig(res) {
+  const baseUrl = process.env.FREELLMAPI_BASE_URL;
+  const apiKey = process.env.FREELLMAPI_API_KEY;
+  if (!baseUrl || !apiKey) {
+    res.status(503).json({
+      error: 'not_configured',
+      message: 'Set FREELLMAPI_BASE_URL and FREELLMAPI_API_KEY in .env — see README setup.',
+    });
+    return null;
+  }
+  return { baseUrl, apiKey };
+}
+
+function workspaceSummary(id, ws) {
+  return {
+    id,
+    name: ws.name,
+    source: ws.source,
+    fileCount: ws.index.manifest.length,
+    languages: [...new Set(ws.index.manifest.map((f) => f.language))].sort(),
+    indexedBytes: ws.index.manifest.reduce((s, f) => s + f.bytes, 0),
+    chunkCount: ws.index.chunks.length,
+    skipped: ws.stats?.skipped,
+    truncatedIndex: ws.stats?.budgetExhausted === true,
+  };
+}
+
+// A raw-body parser scoped to this one route. It only engages for non-JSON
+// content types, so a `{ gitUrl }` body still goes through the global
+// express.json() above and an archive upload arrives as a Buffer.
+const archiveBody = express.raw({
+  type: (req) => !/^application\/json\b/i.test(req.headers['content-type'] ?? ''),
+  // MERGE NOTE: the WORKSPACE archive cap, not feat/files' per-document one —
+  // they were both called MAX_UPLOAD_BYTES before the merge.
+  limit: MAX_WORKSPACE_ARCHIVE_BYTES,
+});
+
+app.post(
+  '/api/workspace',
+  archiveBody,
+  asyncRoute(async (req, res) => {
+    const isArchive = Buffer.isBuffer(req.body);
+
+    // Shape and URL validation runs BEFORE the rate limiter on purpose. These
+    // checks are free — no process spawned, no bytes unpacked — and charging a
+    // rejected request against the ingest budget would lock a user out for a
+    // minute for mistyping a URL twice. The limiter guards the expensive work
+    // (clone / extract / index), which is what actually needs guarding.
+    let validatedUrl = null;
+    if (!isArchive) {
+      const body = req.body ?? {};
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        return res.status(400).json({ error: 'invalid_body', message: 'Request body must be a JSON object.' });
+      }
+      if (typeof body.gitUrl !== 'string') {
+        return res.status(400).json({
+          error: 'invalid_request',
+          message: 'Send { "gitUrl": "https://…" } as JSON, or a zip/tar.gz body with a non-JSON Content-Type.',
+        });
+      }
+      const check = validateGitUrl(body.gitUrl);
+      if (!check.ok) return res.status(400).json({ error: check.reason, message: check.message });
+      validatedUrl = check.url;
+    } else if (sniffArchiveKind(req.body) === 'unknown') {
+      return res.status(400).json({
+        error: 'unsupported_archive',
+        message: 'Upload is not a zip, tar, or tar.gz archive.',
+      });
+    }
+
+    if (limited(ingestLimiter, req, res, 'workspace imports')) return;
+
+    try {
+      let ingested;
+      if (isArchive) {
+        const name = String(req.query.name ?? 'upload').slice(0, 80).replace(/[^\w.\- ]/g, '') || 'upload';
+        ingested = await ingestFromArchive(req.body, { name });
+      } else {
+        // Re-validated inside ingestFromGitUrl too: the validator is the single
+        // gate in front of git, and it should not depend on a caller remembering
+        // to run it first.
+        ingested = await ingestFromGitUrl(validatedUrl);
+      }
+
+      if (ingested.index.manifest.length === 0) {
+        return res.status(422).json({
+          error: 'nothing_indexed',
+          message: 'Nothing indexable was found — every file was excluded as binary, ignored, or over the size cap.',
+        });
+      }
+
+      const value = {
+        kind: 'workspace',
+        name: ingested.name,
+        source: ingested.source,
+        index: ingested.index,
+        stats: ingested.stats,
+        summary: `${ingested.name} — ${ingested.index.manifest.length} files`,
+      };
+      const id = registry.set('workspace', value, { bytes: ingested.bytes });
+      return res.status(201).json({ workspace: workspaceSummary(id, value), registry: registry.stats() });
+    } catch (err) {
+      if (err?.status && err?.code) {
+        return res.status(err.status).json({ error: err.code, message: err.message });
+      }
+      throw err;
+    }
+  }),
+);
+
+app.get('/api/workspaces', (req, res) => {
+  const items = registry
+    .list('workspace')
+    .map((meta) => {
+      const ws = registry.get(meta.id);
+      return ws ? { ...workspaceSummary(meta.id, ws), createdAt: meta.createdAt, expiresAt: meta.expiresAt } : null;
+    })
+    .filter(Boolean);
+  res.json({ workspaces: items, registry: registry.stats(), ephemeral: true });
+});
+
+app.get('/api/workspace/:id', (req, res) => {
+  const ws = registry.get(req.params.id);
+  if (!ws || ws.kind !== 'workspace') {
+    return res.status(404).json({ error: 'workspace_not_found', message: 'No such workspace — it may have expired.' });
+  }
+  // The manifest is metadata only; file contents are never served back out.
+  res.json({ workspace: workspaceSummary(req.params.id, ws), manifest: ws.index.manifest });
+});
+
+app.delete('/api/workspace/:id', (req, res) => {
+  const removed = registry.delete(req.params.id);
+  res.status(removed ? 200 : 404).json({ ok: removed });
+});
+
+app.post(
+  '/api/skill',
+  asyncRoute(async (req, res) => {
+    const body = req.body ?? null;
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ error: 'invalid_body', message: 'Request body must be a JSON object.' });
+    }
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    if (!name || name.length > SKILL_LIMITS.maxNameChars) {
+      return res.status(400).json({ error: 'invalid_name', message: `name is required and must be ${SKILL_LIMITS.maxNameChars} characters or fewer.` });
+    }
+    if (!description || description.length > SKILL_LIMITS.maxDescriptionChars) {
+      return res.status(400).json({
+        error: 'invalid_description',
+        message: `description is required and must be ${SKILL_LIMITS.maxDescriptionChars} characters or fewer.`,
+      });
+    }
+
+    let workspace;
+    if (body.workspaceId !== undefined) {
+      workspace = registry.get(String(body.workspaceId));
+      if (!workspace || workspace.kind !== 'workspace') {
+        return res.status(404).json({ error: 'workspace_not_found', message: 'No such workspace — it may have expired.' });
+      }
+    }
+    const rawText = typeof body.text === 'string' ? body.text : '';
+    if (!workspace && !rawText.trim()) {
+      return res.status(400).json({ error: 'no_source', message: 'Provide either a workspaceId or a text body to distil from.' });
+    }
+
+    if (limited(skillLimiter, req, res, 'skill distillations')) return;
+    const config = requireRouterConfig(res);
+    if (!config) return;
+    const models = await loadAgentModels();
+    if (models.length === 0) {
+      return res.status(503).json({ error: 'no_agents_configured', message: 'server/config/agents.json has no models listed.' });
+    }
+
+    try {
+      const skill = await distillSkill({
+        name,
+        description,
+        workspace,
+        rawText,
+        config: { ...config, models },
+        runCouncilFn: runCouncil,
+      });
+      const value = { kind: 'skill', ...skill };
+      const id = registry.set('skill', value, { bytes: estimateSkillBytes(value) });
+      return res.status(201).json({ skill: { id, ...skill } });
+    } catch (err) {
+      if (err?.status) return res.status(err.status).json({ error: err.code ?? 'skill_failed', message: err.message });
+      throw err;
+    }
+  }),
+);
+
+app.get('/api/skills', (req, res) => {
+  const items = registry
+    .list('skill')
+    .map((meta) => {
+      const skill = registry.get(meta.id);
+      return skill
+        ? {
+            id: meta.id,
+            name: skill.name,
+            description: skill.description,
+            sourceFiles: skill.sourceFiles,
+            createdAt: meta.createdAt,
+            expiresAt: meta.expiresAt,
+          }
+        : null;
+    })
+    .filter(Boolean);
+  // Named in the payload so nobody reading this API ever concludes a model was
+  // trained. A skill is a saved prompt, full stop.
+  res.json({ skills: items, kind: 'prompt-pack', trainsModels: false, ephemeral: true });
+});
+
+app.delete('/api/skill/:id', (req, res) => {
+  const removed = registry.delete(req.params.id);
+  res.status(removed ? 200 : 404).json({ ok: removed });
+});
 
 app.post(
   '/api/chat',
@@ -678,6 +981,7 @@ app.post(
     const contextShares = allocateContextBudget([
       attachedFiles.length > 0 && 'attachments',
       wantsWeb && 'web',
+      (validated.workspaceId || validated.skillIds?.length) && 'workspace',
     ]);
     const attachments = buildAttachmentContext(attachedFiles, {
       budgetChars: Math.min(MAX_ATTACHMENT_PROMPT_CHARS, contextShares.attachments ?? MAX_ATTACHMENT_PROMPT_CHARS),
@@ -689,6 +993,10 @@ app.post(
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    // A missing/expired workspace or skill is resolved BEFORE the SSE headers
+    // would ideally go out, but the stream is already open by here, so it is
+    // reported as an SSE error event rather than an HTTP status. The UI shows
+    // it in the splash line either way.
     let clientGone = false;
     req.on('close', () => {
       clientGone = true;
@@ -762,6 +1070,27 @@ app.post(
         });
       }
 
+      // Workspace + skills: the same shape of contribution as the rest.
+      // buildChatAugmentation throws a {status, code} error for an expired
+      // workspace/skill; the catch below turns that into an SSE error event.
+      let augmentation = { systemPrompt: undefined, extraContext: undefined, meta: null };
+      if (validated.workspaceId || validated.skillIds?.length) {
+        augmentation = buildChatAugmentation({
+          registry,
+          workspaceId: validated.workspaceId,
+          skillIds: validated.skillIds ?? [],
+          question: validated.message,
+          onEvent: send,
+          ...(contextShares.workspace ? { options: { contextChars: contextShares.workspace } } : {}),
+        });
+        // Pre-status provenance event — see the SSE EVENT TAXONOMY note above.
+        // It carries which files were read and whether the budget truncated, so
+        // the UI can show provenance while the answer is still being scored.
+        if (augmentation.meta?.workspace || augmentation.meta?.skills.length) {
+          send({ type: 'workspace', ...augmentation.meta });
+        }
+      }
+
       // Every feature that wants to influence the prompt CONTRIBUTES here
       // instead of spreading its own systemPrompt/extraContext into the call —
       // otherwise a request that is code mode AND has attachments AND used the
@@ -774,6 +1103,11 @@ app.post(
           extraContext: buildCodeContext(validated.language),
         },
         attachments.context && { source: 'attachments', extraContext: attachments.context },
+        (augmentation.systemPrompt || augmentation.extraContext) && {
+          source: 'workspace',
+          systemPrompt: augmentation.systemPrompt,
+          extraContext: augmentation.extraContext,
+        },
         webContext?.ok && {
           source: 'web',
           systemPrompt: webContext.systemPrompt,

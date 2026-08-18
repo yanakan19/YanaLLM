@@ -106,11 +106,15 @@ worked example of steps 1-3 above, if you want to see it applied.
 | `GET /api/live` | Liveness: `{ ok: true, uptimeSeconds }` whenever the process is serving HTTP. Checks nothing else — this is what the Docker `HEALTHCHECK` probes. |
 | `GET /api/health` | Readiness: `{ ok, configured, agentCount, routerReachable, routerCheckedAt, … }`. `ok` requires the env vars set, at least one agent model configured, *and* a real `GET /v1/models` probe of the router succeeding — it returns **503** when not ready. The probe is cached for `ROUTER_HEALTH_TTL_MS` (default 45s) and concurrent callers share one in-flight request, so polling costs at most one router call per TTL. Don't wire it to anything that restarts the app on a false: a down router is not fixed by a restart. Use `/api/live` for that. |
 | `GET /api/config` | `{ agentCount, configured, maxMessageChars, maxImagePromptChars, modes, codeLanguages, vision: {…}, maxUploadBytes, maxUploadFiles, uploadTtlMs, allowedExtensions, webEnabled, webSearchProvider }` for the UI. |
-| `POST /api/chat` | `{ "message": "…" }` plus any optional field — `mode`/`language` ([Code mode](#code-mode)), `images` ([Vision](#vision-images)), `uploadIds` ([Files](#files)), `web` ([Web access](#web-access)) → a `text/event-stream` of `attachments` / `vision` / `sources` / `status` / `agent` / `result` / `error` events. See [SSE events](#sse-events). |
+| `POST /api/chat` | `{ "message": "…" }` plus any optional field — `mode`/`language` ([Code mode](#code-mode)), `images` ([Vision](#vision-images)), `uploadIds` ([Files](#files)), `web` ([Web access](#web-access)),
+`workspaceId`/`skillIds` ([Workspaces & Skills](#workspaces--skills)) → a `text/event-stream` of `attachments` / `vision` / `sources` / `workspace` / `status` / `agent` / `result` / `error` events. See [SSE events](#sse-events). |
 | `POST /api/image` | `{ "prompt": "…" }` → `{ ok, dataUrl, mimeType, bytes, model, latencyMs }`. Plain JSON, not SSE — see [Image generation](#image-generation). |
 | `POST /api/upload` | `multipart/form-data`, one or more parts named `files` → `201 { uploads: [{ id, name, kind, bytes, chars, expiresAt }] }`. See [Files](#files). |
 | `GET /api/uploads/:id` | Metadata for one live upload, or `404 unknown_upload` once it has expired. Never returns the extracted text. |
 | `DELETE /api/uploads/:id` | Forgets an upload immediately — what the UI's chip "×" calls. `204` on success. |
+| `POST /api/workspace` | `{ "gitUrl": "…" }` as JSON, or a zip/tar.gz body with a non-JSON content type → `201 { workspace, registry }`. See [Workspaces & Skills](#workspaces--skills). |
+| `GET /api/workspaces` · `GET`/`DELETE /api/workspace/:id` | List, inspect (manifest only — file contents are never served back out) and forget a workspace. |
+| `POST /api/skill` · `GET /api/skills` · `DELETE /api/skill/:id` | Distil, list and forget a skill. A skill is a saved prompt pack; **no model is trained**. |
 
 `POST /api/chat` fails fast with a JSON error body rather than a 500 or a
 hang:
@@ -780,6 +784,50 @@ The test when adding something: does it describe the **input** (own event,
 emitted early) or the **output** (payload on `result`)? The same comment
 lives at the emit site in `server/index.js`.
 
+## Optional fields on /api/chat
+
+Every optional field follows the **absent-key** convention:
+`validateChatRequest({ message: 'hi' })` returns exactly `{ message: 'hi' }` —
+no `images: []`, no `uploadIds: []`, no `web: false`. A key appears only when
+the caller actually supplied it, or when a mode genuinely activates it
+(`mode: 'code'` brings `language` with it). This keeps the shape of the
+overwhelmingly common request untouched as features are added, and it is why
+the original exact-shape `toEqual` assertions in
+`tests/validateChatRequest.test.js` still pass unmodified. Downstream code
+reads `validated.uploadIds ?? []` and `validated.web === true`.
+
+## Composing context
+
+Five features can each want a say in the prompt for one question: code mode's
+directive, attached files, a workspace + skills, and web retrieval. Each one
+would naturally set `runCouncil()`'s `systemPrompt` / `extraContext` — and if
+two are active at once, the second silently erases the first, so a user's
+uploaded PDF or the pages just fetched vanish with no error anywhere.
+
+`server/contextAssembly.js` makes that impossible. Features **contribute**
+`{ source, systemPrompt, extraContext }`; the module composes them:
+
+* **Ordering** is fixed (`code → attachments → workspace → web`), not
+  whatever order the route happened to build them in — so the prompt is
+  reproducible. The principle: what the user put in front of us outranks what
+  the server went and fetched.
+* **Budget** is on the TOTAL (`CONTEXT_BUDGET_CHARS`, default 24 000), not
+  per-feature. Each feature's own cap was sized as if it were the only one
+  present, so three together could be triple what any of them intended. The
+  total is split fair-share, and the remainder goes to the higher-priority
+  sources — a small source is never starved out entirely.
+* `allocateContextBudget()` hands each active source its share *before* it
+  builds anything (`MAX_ATTACHMENT_PROMPT_CHARS`, `WEB_CONTEXT_MAX_CHARS` and
+  `WORKSPACE_CONTEXT_CHARS` become ceilings, not floors), so each source
+  truncates its own text with its own informative marker rather than being cut
+  blind at the end.
+* System prompts are **concatenated**, not replaced: "write Python" and "cite
+  your sources as [Source N]" are both true at once.
+
+`tests/contextAssembly.test.js` covers the module and
+`tests/chatContextComposition.test.js` covers the wiring — code mode +
+attachments + web on one request, all present, ordered, and sharing one budget.
+
 ## Web access
 
 `POST /api/chat` accepts an optional `web: true`. When set, the server does a
@@ -956,6 +1004,115 @@ version carrying a high-severity advisory, and this repo ships few runtime deps
 in total. For a module whose entire job is touching attacker-influenced URLs, a
 compact extractor that can be read end to end is the better trade.
 
+## Workspaces & Skills
+
+Bring a repository or a large file into the chat's context, ask questions
+about it, and distil what you learn into a reusable prompt pack.
+
+### What a "skill" is — and what it is not
+
+A skill is a **prompt pack**: a system-prompt fragment plus a few reference
+excerpts, produced by running the council once and keeping the winning
+answer. Referencing a skill later prepends those saved strings to your
+request.
+
+**No model is trained, fine-tuned, or modified in any way.** Nothing is sent
+anywhere to be learned from, no weights are touched, and a skill has no
+effect on any model outside the single request that references it. This is
+prompt-pack distillation. Delete a skill and every trace of it is gone.
+`GET /api/skills` says as much in its own payload (`"kind": "prompt-pack"`,
+`"trainsModels": false`) so nobody integrating against this API can come away
+with the wrong idea.
+
+### Adding a workspace
+
+```bash
+# a public repository (https only)
+curl -X POST localhost:4000/api/workspace \
+  -H 'Content-Type: application/json' \
+  -d '{"gitUrl":"https://github.com/expressjs/cors"}'
+
+# or a zip / tar / tar.gz upload (any non-JSON Content-Type)
+curl -X POST 'localhost:4000/api/workspace?name=my-project' \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @project.zip
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/workspace` | Index a repo (`{ gitUrl }`) or an uploaded archive (raw body) |
+| `GET /api/workspaces` | List indexed workspaces + registry budget |
+| `GET /api/workspace/:id` | One workspace's summary and file manifest |
+| `DELETE /api/workspace/:id` | Forget a workspace now |
+| `POST /api/skill` | Distil a skill (`{ name, description, workspaceId }` or `{ …, text }`) |
+| `GET /api/skills` | List stored skills |
+| `DELETE /api/skill/:id` | Forget a skill |
+
+`POST /api/chat` accepts two optional extra fields:
+
+```jsonc
+{ "message": "how are preflight requests handled?",
+  "workspaceId": "…",        // retrieve from this workspace
+  "skillIds": ["…"] }        // prepend these prompt packs
+```
+
+Both are optional and absent by default: a request with neither behaves
+exactly as it did before. When a workspace is attached, the stream carries an
+extra `workspace` SSE event listing the files the answer was actually
+grounded in, alongside the usual `status` splashes ("Searching 17 indexed
+files…", "Reading 2 files…").
+
+### How retrieval works
+
+Indexing walks the tree, skipping `.git`, `node_modules` and friends,
+anything matching the repo's `.gitignore`, files with binary extensions,
+files containing a NUL byte in their first 8KB, and files over a size cap.
+What survives becomes a manifest plus an inverted index over 60-line chunks.
+
+Queries are scored with BM25 over that index, plus a bonus when a query word
+appears in the **file path** (filenames are the most reliable topic labels a
+repo has) and a bonus for covering more distinct query terms. The top files
+are packed into labelled blocks — `=== FILE: lib/index.js (lines 121-180,
+javascript) ===` — under a hard character budget, and the model is told to
+cite paths and to say plainly when the answer is not in what it was given.
+
+### Honest limits
+
+- **Workspaces and skills are ephemeral.** They live in memory only. A
+  restart, a redeploy, or a Fly machine move loses every one of them. Fly
+  disks are ephemeral too, and the cloned checkout is deleted as soon as it
+  has been indexed — nothing is persisted anywhere.
+- **The registry is bounded** by a TTL, a total-byte budget, and an entry
+  count. When it fills, the least recently used workspace is evicted. A
+  workspace can therefore disappear mid-session; the API says so explicitly
+  rather than answering as though it were still there.
+- **Retrieval is keyword matching, not semantic search.** Ask about "rate
+  limiting" and it finds files containing those words; ask about "throttling"
+  when the code says "rate limit" and it may not. There are no embeddings —
+  v1 is deliberately deterministic, free, and offline. Word questions using
+  the vocabulary you expect the code itself to use.
+- **Only excerpts reach the model, never whole files.** The context budget is
+  strict, because every character is multiplied by ~28 upstream calls. Every
+  omission is marked visibly in the context so the panel can tell it is
+  working from a fragment.
+- **This reads code. It never runs it.** Nothing from a workspace is
+  executed, evaluated, installed, or built. No `npm install`, no scripts, no
+  sandbox — the files are read as text and nothing more.
+- **Public repositories only, over https.** `git://`, `ssh://`, `file://` and
+  `ext::` are refused, as are URLs pointing at loopback, private, or
+  link-local addresses. Private repos fail with a clear message instead of
+  prompting for credentials.
+- **Archive uploads are size-capped and path-checked.** Entries that would
+  escape the extraction directory (zip-slip), symlinks, and oversize members
+  are skipped rather than written.
+
+Relevant environment variables: `WORKSPACE_TTL_MS`,
+`WORKSPACE_REGISTRY_MAX_BYTES`, `WORKSPACE_REGISTRY_MAX_ENTRIES`,
+`WORKSPACE_MAX_UPLOAD_BYTES`, `WORKSPACE_MAX_FILE_BYTES`,
+`WORKSPACE_MAX_FILES`, `WORKSPACE_CONTEXT_CHARS`, `WORKSPACE_TOP_K`,
+`WORKSPACE_CLONE_TIMEOUT_MS`, `WORKSPACE_ALLOWED_GIT_HOSTS`,
+`INGEST_RATE_LIMIT_MAX`, `MAX_SKILLS_PER_CHAT`.
+
 ## Tests
 
 ```bash
@@ -1002,6 +1159,16 @@ ports (the pattern `tests/endpoints.test.js` already uses), so the SSRF guards
 are provable offline and no test depends on a search engine being in a good
 mood. The one exception is loopback DNS, which the reserved-hostname and
 router-address tests resolve locally.
+
+The Workspaces & Skills feature adds `tests/workspaceGitUrl.test.js` (every
+rejected transport, argument-injection and SSRF shape), `workspaceArchive`
+(zip-slip against real hand-built archives, symlink refusal, zip-bomb caps),
+`workspaceIndex` (exclude/binary filtering and retrieval relevance on a
+fixture tree, plus context-budget truncation), `workspaceRegistry` (TTL and
+eviction on an injected clock), `workspaceSkills` (the store → list → use
+path with the council mocked) and `workspaceEndpoints`. These never touch the
+network either — the one thing they cannot cover offline is a real `git
+clone`, which was verified separately by hand.
 
 ## Remote deployment
 
