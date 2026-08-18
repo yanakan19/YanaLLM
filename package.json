@@ -1,0 +1,27 @@
+{
+  "name": "yana-llm",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Reusable multi-agent LLM council: fan a question out to up to 28 free models via a self-hosted FreeLLMAPI router, score every answer anonymously with a weighted matrix, return the best one. No domain-specific code — adapt council.js's system prompt per project.",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "generate-agents": "node scripts/generate-agents.mjs",
+    "test": "node scripts/generate-agents.mjs --self-test && vitest run",
+    "test:unit": "vitest run",
+    "test:watch": "vitest"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "vitest": "^4.1.10"
+  }
+}
