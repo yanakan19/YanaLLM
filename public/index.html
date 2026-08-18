@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>YanaFreeLLM Council</title>
 <link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="vendor/prism/prism-theme.css" />
 </head>
 <body>
   <div class="app">
@@ -16,11 +17,28 @@
     <main id="thread" class="thread"></main>
 
     <form id="composer" class="composer">
-      <input id="input" type="text" placeholder="Ask something…" autocomplete="off" />
-      <button type="submit">Send</button>
+      <div class="composer-row">
+        <label class="mode-toggle">
+          <input id="code-mode" type="checkbox" />
+          <span>Code mode</span>
+        </label>
+        <select id="code-language" disabled>
+          <option value="">Any language</option>
+        </select>
+        <span class="mode-note" title="This app writes code. It never runs it.">writes code — never runs it</span>
+      </div>
+      <div class="composer-row">
+        <input id="input" type="text" placeholder="Ask something…" autocomplete="off" />
+        <button type="submit">Send</button>
+      </div>
     </form>
   </div>
 
+  <!-- Prism is vendored locally (see scripts/vendor-prism.mjs), not pulled
+       from a CDN — the deploy may sit behind an egress policy. -->
+  <script>window.Prism = window.Prism || {}; window.Prism.manual = true;</script>
+  <script src="vendor/prism/prism.js"></script>
+  <script src="codeview.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

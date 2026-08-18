@@ -2,6 +2,15 @@ const thread = document.getElementById('thread');
 const composer = document.getElementById('composer');
 const input = document.getElementById('input');
 const sendButton = composer.querySelector('button[type="submit"]');
+const codeModeToggle = document.getElementById('code-mode');
+const codeLanguageSelect = document.getElementById('code-language');
+
+// The language picker is meaningless outside code mode, and the server
+// rejects `language` without `mode: "code"` — so keep it disabled in lockstep.
+codeModeToggle?.addEventListener('change', () => {
+  codeLanguageSelect.disabled = !codeModeToggle.checked;
+  input.placeholder = codeModeToggle.checked ? 'Describe the code you need…' : 'Ask something…';
+});
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -103,7 +112,12 @@ async function runChat(message) {
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({
+      message,
+      ...(codeModeToggle?.checked
+        ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
+        : {}),
+    }),
   });
 
   if (!res.ok || !res.body) {
@@ -154,7 +168,16 @@ async function runChat(message) {
         addMessage(`Council failed: ${evt.result.error}`, 'bot');
         return;
       }
-      addMessage(evt.result.winner.content, 'bot');
+      // Code mode: the server attaches a parsed { prose, blocks } payload to
+      // the result, so render files instead of one wall of markdown.
+      if (evt.result.code && window.CouncilCode) {
+        const el = addMessage('', 'bot');
+        el.classList.add('code-result');
+        window.CouncilCode.renderCodeResult(el, evt.result.code);
+        thread.scrollTop = thread.scrollHeight;
+      } else {
+        addMessage(evt.result.winner.content, 'bot');
+      }
       addRanking(evt.result);
     } else if (evt.type === 'error') {
       splash.querySelector('.txt').textContent = `Error: ${evt.message}`;
@@ -174,4 +197,13 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
     addMessage(`Council of ${cfg.agentCount} agents is ready. Ask anything.`, 'bot');
   }
   if (cfg.maxMessageChars) input.maxLength = cfg.maxMessageChars;
+  if (Array.isArray(cfg.codeLanguages) && codeLanguageSelect) {
+    window.CouncilCode?.setLanguageCatalog(cfg.codeLanguages);
+    for (const lang of cfg.codeLanguages) {
+      const opt = document.createElement('option');
+      opt.value = lang.id;
+      opt.textContent = lang.label;
+      codeLanguageSelect.appendChild(opt);
+    }
+  }
 }).catch(() => {});

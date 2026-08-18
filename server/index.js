@@ -7,6 +7,14 @@ import { runCouncil } from './council.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
 import { probeRouter } from './freellmapiClient.js';
+import {
+  CODE_LANGUAGE_IDS,
+  codeLanguageCatalog,
+  normalizeLanguage,
+  buildCodeSystemPrompt,
+  buildCodeContext,
+} from './codeMode.js';
+import { extractCodeBlocks, withFileNames } from './codeBlocks.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 4000;
@@ -172,12 +180,24 @@ app.get(
   '/api/config',
   asyncRoute(async (req, res) => {
     const models = await loadAgentModels();
-    res.json({ agentCount: models.length, configured: isConfigured(), maxMessageChars: MAX_MESSAGE_CHARS });
+    res.json({
+      agentCount: models.length,
+      configured: isConfigured(),
+      maxMessageChars: MAX_MESSAGE_CHARS,
+      // Code mode: the allowlist the UI's language picker is built from.
+      // The council WRITES code; it never runs it — see README "Code mode".
+      modes: CHAT_MODES,
+      codeLanguages: codeLanguageCatalog(),
+    });
   }),
 );
 
+export const CHAT_MODES = ['chat', 'code'];
+
 /**
- * Validates an /api/chat body. Returns either `{ message }` or
+ * Validates an /api/chat body. Returns either
+ * `{ message, mode, language }` (mode defaults to 'chat'; language is null
+ * unless mode is 'code' and one was supplied) or
  * `{ error: { status, body } }` describing the 4xx to send — kept pure so
  * it is unit-testable without a live server.
  */
@@ -209,7 +229,62 @@ export function validateChatRequest(body) {
       },
     };
   }
-  return { message: trimmed };
+
+  // --- code mode -----------------------------------------------------------
+  const { mode: rawMode, language: rawLanguage } = body;
+  let mode = 'chat';
+  if (rawMode !== undefined && rawMode !== null) {
+    if (typeof rawMode !== 'string' || !CHAT_MODES.includes(rawMode)) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'invalid_mode',
+            message: `mode must be one of: ${CHAT_MODES.join(', ')}.`,
+            supportedModes: CHAT_MODES,
+          },
+        },
+      };
+    }
+    mode = rawMode;
+  }
+
+  let language = null;
+  if (rawLanguage !== undefined && rawLanguage !== null && rawLanguage !== '') {
+    if (mode !== 'code') {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'language_requires_code_mode',
+            message: 'language is only meaningful with mode: "code". Set mode to "code" or drop language.',
+          },
+        },
+      };
+    }
+    // Unknown languages are rejected rather than quietly dropped: silently
+    // ignoring the hint would produce code in some other language with no
+    // explanation of why.
+    const canonical = typeof rawLanguage === 'string' ? normalizeLanguage(rawLanguage) : null;
+    if (!canonical) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'unsupported_language',
+            message: `language must be one of the supported ids (got ${JSON.stringify(rawLanguage)}).`,
+            supportedLanguages: CODE_LANGUAGE_IDS,
+          },
+        },
+      };
+    }
+    language = canonical;
+  }
+
+  // Absent-key optional: a plain chat request still validates to exactly
+  // `{ message }`, so nothing downstream (or in the existing tests) sees a
+  // shape change. Only a code request grows the extra keys.
+  return mode === 'code' ? { message: trimmed, mode, language } : { message: trimmed };
 }
 
 app.post(
@@ -264,11 +339,37 @@ app.post(
     };
 
     try {
+      const isCode = validated.mode === 'code';
       const result = await runCouncil({
         question: validated.message,
         config: { baseUrl, apiKey, models },
+        // Code mode rides runCouncil's existing systemPrompt/extraContext
+        // seams rather than a parallel code path.
+        ...(isCode
+          ? {
+              systemPrompt: buildCodeSystemPrompt(validated.language),
+              extraContext: buildCodeContext(validated.language),
+              scoring: { mode: 'code', language: validated.language },
+            }
+          : {}),
         onEvent: send,
       });
+
+      // Attach the parsed files to the final `result` payload rather than
+      // inventing a new SSE event — other branches are adding events and the
+      // fewer new names, the fewer merge collisions.
+      if (isCode && result.ok) {
+        const { prose, blocks } = extractCodeBlocks(result.winner.content);
+        result.code = {
+          mode: 'code',
+          requestedLanguage: validated.language,
+          prose,
+          blocks: withFileNames(blocks),
+          // Restated on the wire so no client ever assumes otherwise.
+          executed: false,
+        };
+      }
+
       send({ type: 'result', result });
     } catch (err) {
       console.error('[chat] council run failed:', err);

@@ -14,7 +14,7 @@ const DEFAULT_SYSTEM_PROMPT =
  * inject retrieved context by adding extra system messages before the user
  * turn (see the `extraContext` param) — this file itself stays generic.
  */
-export async function runCouncil({ question, config, systemPrompt, extraContext, onEvent }) {
+export async function runCouncil({ question, config, systemPrompt, extraContext, scoring, onEvent }) {
   const { baseUrl, apiKey, models } = config;
   const emit = (type, data) => onEvent?.({ type, ...data });
 
@@ -64,7 +64,13 @@ export async function runCouncil({ question, config, systemPrompt, extraContext,
 
   emit('status', { message: 'Ranking responses anonymously…' });
 
-  const { criteria, matrix } = scoreAndRank(question, successes.map((a) => ({ agentNumber: a.agentNumber, content: a.content })));
+  // `scoring` is optional and defaults to the standard text criteria; code
+  // mode passes { mode: 'code', language } to swap in the code criteria.
+  const { criteria, matrix } = scoreAndRank(
+    question,
+    successes.map((a) => ({ agentNumber: a.agentNumber, content: a.content })),
+    scoring ?? {},
+  );
 
   emit('status', { message: 'Here we go.' });
 

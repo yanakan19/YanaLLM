@@ -152,3 +152,87 @@ body {
 }
 .composer button:disabled { opacity: 0.5; cursor: default; }
 .composer input:disabled { opacity: 0.6; cursor: default; }
+
+/* ---- code mode ---------------------------------------------------------- */
+
+.composer { flex-direction: column; }
+.composer-row { display: flex; gap: 8px; align-items: center; }
+.composer-row:last-child { align-items: stretch; }
+
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+}
+#code-language {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+#code-language:disabled { opacity: 0.45; }
+.mode-note {
+  margin-left: auto;
+  font-size: 0.75rem;
+  opacity: 0.6;
+  letter-spacing: 0.02em;
+}
+
+.msg.code-result { max-width: 100%; width: 100%; }
+.code-prose { white-space: pre-wrap; margin-bottom: 10px; }
+.code-note { opacity: 0.7; font-style: italic; }
+
+.code-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.code-count { font-size: 0.8rem; opacity: 0.7; }
+
+.code-block {
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #1f1c26;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+.code-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.code-lang { opacity: 0.6; }
+.code-warn { color: #ffb454; }
+.code-actions { margin-left: auto; display: flex; gap: 6px; }
+
+.code-btn {
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.code-btn:hover { background: rgba(255, 255, 255, 0.08); }
+
+.code-block pre {
+  margin: 0;
+  padding: 12px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  background: transparent;
+}
+.code-block pre code { background: transparent; }
