@@ -2,16 +2,41 @@ const thread = document.getElementById('thread');
 const composer = document.getElementById('composer');
 const input = document.getElementById('input');
 const sendButton = composer.querySelector('button[type="submit"]');
+const modeButtons = [...document.querySelectorAll('.mode')];
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
-// trips the server's rate limit.
+// trips the server's rate limit. Image generation is rate-limited far harder
+// server-side, so the same guard matters more there, not less.
 let busy = false;
+let mode = 'chat';
+const PLACEHOLDERS = { chat: 'Ask something…', image: 'Describe an image… (or type /image … in either mode)' };
+let maxChars = { chat: 4000, image: 1000 };
+
+function setMode(next) {
+  mode = next;
+  for (const b of modeButtons) {
+    const on = b.dataset.mode === next;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
+  input.placeholder = PLACEHOLDERS[next];
+  input.maxLength = maxChars[next];
+}
+
+for (const b of modeButtons) {
+  b.addEventListener('click', () => {
+    if (busy) return;
+    setMode(b.dataset.mode);
+    input.focus();
+  });
+}
 
 function setBusy(next) {
   busy = next;
   input.disabled = next;
   sendButton.disabled = next;
+  for (const b of modeButtons) b.disabled = next;
   if (!next) input.focus();
 }
 
@@ -79,22 +104,90 @@ function escapeAttr(s) {
   return String(s).replace(/"/g, '&quot;');
 }
 
+function addImageCard(dataUrl, prompt, { mimeType = 'image/png', bytes = 0 } = {}) {
+  const ext = (mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+  const meta = `${mimeType} · ${Math.round(bytes / 1024)} KB`;
+  const card = document.createElement('div');
+  card.className = 'image-card';
+
+  const img = document.createElement('img');
+  img.src = dataUrl;
+  img.alt = prompt;
+  img.loading = 'lazy';
+  card.appendChild(img);
+
+  const row = document.createElement('div');
+  row.className = 'meta';
+  const label = document.createElement('span');
+  label.textContent = meta;
+  const dl = document.createElement('a');
+  dl.className = 'dl';
+  dl.href = dataUrl;
+  dl.download = `image-${Date.now()}.${ext}`;
+  dl.textContent = 'Download';
+  row.append(label, dl);
+  card.appendChild(row);
+
+  thread.appendChild(card);
+  thread.scrollTop = thread.scrollHeight;
+  return card;
+}
+
 composer.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (busy) return;
-  const message = input.value.trim();
-  if (!message) return;
+  const raw = input.value.trim();
+  if (!raw) return;
+
+  // Slash trigger works from either mode, so "/image a red fox" does the right
+  // thing without hunting for the toggle first.
+  const slash = /^\/(image|img|draw)\s+/i.exec(raw);
+  const wantsImage = Boolean(slash) || mode === 'image';
+  const text = slash ? raw.slice(slash[0].length).trim() : raw;
+  if (!text) return;
+
   input.value = '';
-  addMessage(message, 'user');
+  addMessage(raw, 'user');
   setBusy(true);
   try {
-    await runChat(message);
+    await (wantsImage ? runImage(text) : runChat(text));
   } catch (err) {
-    addMessage(`Couldn't reach the council: ${err?.message ?? err}`, 'bot');
+    addMessage(
+      wantsImage
+        ? `Couldn't generate that image: ${err?.message ?? err}`
+        : `Couldn't reach the council: ${err?.message ?? err}`,
+      'bot',
+    );
   } finally {
     setBusy(false);
   }
 });
+
+async function runImage(prompt) {
+  const splash = addSplash('Generating image… free image models are slow, this can take a while.');
+
+  const res = await fetch('/api/image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    const retryAfter = res.headers.get('Retry-After');
+    const detail =
+      body.error === 'rate_limited' && retryAfter
+        ? `Too many image requests — try again in ${retryAfter}s.`
+        : body.message;
+    splash.querySelector('.txt').textContent = detail || `Couldn't generate that image (HTTP ${res.status}).`;
+    splash.querySelector('.spinner').style.display = 'none';
+    return;
+  }
+
+  splash.remove();
+  addImageCard(body.dataUrl, prompt, { mimeType: body.mimeType, bytes: body.bytes });
+}
 
 async function runChat(message) {
   const splash = addSplash('Thinking…');
@@ -171,7 +264,14 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
       'bot',
     );
   } else {
-    addMessage(`Council of ${cfg.agentCount} agents is ready. Ask anything.`, 'bot');
+    addMessage(
+      `Council of ${cfg.agentCount} agents is ready. Ask anything — or switch to 🎨 Image (or type /image …) to generate a picture.`,
+      'bot',
+    );
   }
-  if (cfg.maxMessageChars) input.maxLength = cfg.maxMessageChars;
+  if (cfg.maxMessageChars) maxChars.chat = cfg.maxMessageChars;
+  if (cfg.maxImagePromptChars) maxChars.image = cfg.maxImagePromptChars;
+  setMode(mode); // re-apply so the input picks up the server's real cap
 }).catch(() => {});
+
+setMode('chat');
