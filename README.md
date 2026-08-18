@@ -105,8 +105,8 @@ worked example of steps 1-3 above, if you want to see it applied.
 | --- | --- |
 | `GET /api/live` | Liveness: `{ ok: true, uptimeSeconds }` whenever the process is serving HTTP. Checks nothing else — this is what the Docker `HEALTHCHECK` probes. |
 | `GET /api/health` | Readiness: `{ ok, configured, agentCount, routerReachable, routerCheckedAt, … }`. `ok` requires the env vars set, at least one agent model configured, *and* a real `GET /v1/models` probe of the router succeeding — it returns **503** when not ready. The probe is cached for `ROUTER_HEALTH_TTL_MS` (default 45s) and concurrent callers share one in-flight request, so polling costs at most one router call per TTL. Don't wire it to anything that restarts the app on a false: a down router is not fixed by a restart. Use `/api/live` for that. |
-| `GET /api/config` | `{ agentCount, configured, maxMessageChars, maxImagePromptChars, modes, codeLanguages }` for the UI. |
-| `POST /api/chat` | `{ "message": "…" }`, optionally `{ "mode": "code", "language": "python" }` → a `text/event-stream` of `status` / `agent` / `result` / `error` events. See [Code mode](#code-mode). |
+| `GET /api/config` | `{ agentCount, configured, maxMessageChars, maxImagePromptChars, modes, codeLanguages, vision: { maxImageEdge, maxImageBytes, maxTotalImageBytes, maxImages, acceptedTypes } }` for the UI. |
+| `POST /api/chat` | `{ "message": "…" }` plus any optional field — `mode`/`language` ([Code mode](#code-mode)), `images` ([Vision](#vision-images)) → a `text/event-stream` of `status` / `vision` / `agent` / `result` / `error` events. |
 | `POST /api/image` | `{ "prompt": "…" }` → `{ ok, dataUrl, mimeType, bytes, model, latencyMs }`. Plain JSON, not SSE — see [Image generation](#image-generation). |
 
 `POST /api/chat` fails fast with a JSON error body rather than a 500 or a
@@ -122,7 +122,14 @@ hang:
 | 400 | `unsupported_language` | `language` is not on the allowlist — the response lists `supportedLanguages` |
 | 400 | `language_requires_code_mode` | `language` sent without `mode: "code"` |
 | 413 | `message_too_long` | over `MAX_MESSAGE_CHARS` (default 4000) |
-| 413 | `body_too_large` | over `JSON_BODY_LIMIT` (default 64kb) |
+| 413 | `body_too_large` | over `JSON_BODY_LIMIT` (default 6mb) |
+| 400 | `invalid_images` | `images` present but not an array |
+| 400 | `invalid_image` | an entry isn't a base64 `data:` URL (remote URLs are refused outright) |
+| 415 | `unsupported_image_type` | not PNG / JPEG / WebP / GIF |
+| 413 | `too_many_images` | over `MAX_IMAGES_PER_MESSAGE` (4) |
+| 413 | `image_too_large` | one image over `MAX_IMAGE_BYTES` (~1.2 MB decoded) |
+| 413 | `images_too_large` | all images over `MAX_TOTAL_IMAGE_BYTES` (~3 MB decoded) |
+| 422 | `no_vision_models` | the message has images and **no** configured council model can accept them |
 | 429 | `rate_limited` | over `RATE_LIMIT_MAX` runs per `RATE_LIMIT_WINDOW_MS` per IP (default 10/min) — response carries `Retry-After` |
 | 503 | `not_configured` / `no_agents_configured` | router env vars missing, or `agents.json` empty |
 
@@ -428,6 +435,125 @@ written by a hand-rolled STORE-method (uncompressed) writer in
 `public/codeview.js`: no dependency, no native binary, and a handful of small
 text files does not need deflate.
 
+## Vision (images)
+
+Attach an image in the composer (button, or just paste a screenshot) and the
+council answers about it. The browser downscales it to a 1024px longest edge
+and re-encodes before upload — the same thing FreeLLMAPI's own Playground
+does, and for the same reason: a council run re-sends every image to *every*
+panel member, base64 inflates it ~33%, and free-tier providers have small
+request bodies and tight token budgets.
+
+**The honest caveat first: free-tier vision coverage is thin, and how much of
+it you get depends entirely on which providers you added to your router.** A
+28-model panel might contribute two models that can actually see. That is not
+a bug in this app — most free text models are text-only — but it does mean an
+image question is answered by a much smaller council than a text question,
+and the UI says so on every image run rather than quietly pretending the panel
+was full. If your router has no vision provider at all, an image request fails
+with a clear `422 no_vision_models` instead of being sent anyway.
+
+### Request shape
+
+`images` is optional. Without it, nothing about a request changes — the user
+turn's `content` stays the plain string it has always been:
+
+```jsonc
+// text only — byte-for-byte what it always was
+{ "message": "what is a tonka bean?" }
+
+// with images
+{ "message": "what is in this photo?",
+  "images": ["data:image/png;base64,iVBORw0KGgo…"] }
+```
+
+Only when images are present does `toMessageContent()`
+(`server/freellmapiClient.js`) build OpenAI multimodal content parts:
+
+```jsonc
+{ "role": "user", "content": [
+    { "type": "text", "text": "what is in this photo?" },
+    { "type": "image_url", "image_url": { "url": "data:image/png;base64,…" } }
+] }
+```
+
+Only base64 `data:` URLs are accepted. A remote `http(s)` image URL is refused
+outright — honouring one would make this server, and every provider behind the
+router, fetch an address a user chose.
+
+An image with no text is a legitimate question; the server substitutes
+"Describe this image." as the prompt.
+
+### Caps
+
+Named constants in `server/vision.js`, published to the browser via
+`GET /api/config` so both ends enforce the same numbers:
+
+| Constant | Default | What |
+| --- | --- | --- |
+| `MAX_IMAGE_EDGE` | 1024 px | longest edge the browser downscales to |
+| `MAX_IMAGE_BYTES` | ~1.2 MB | decoded size of one image |
+| `MAX_TOTAL_IMAGE_BYTES` | ~3 MB | decoded size of all images on a message |
+| `MAX_IMAGES_PER_MESSAGE` | 4 | images per message |
+| `ALLOWED_IMAGE_MIME_TYPES` | PNG, JPEG, WebP, GIF | accepted formats |
+
+`JSON_BODY_LIMIT` defaults to `6mb` (up from `64kb`) to leave room for
+`MAX_TOTAL_IMAGE_BYTES` after base64 inflation. The per-image and total caps
+are the real limits and reject sooner, naming the offending image; a text-only
+deploy can safely set `JSON_BODY_LIMIT=64kb` again.
+
+### How vision capability is detected
+
+The router's `GET /v1/models` does **not** advertise vision capability today —
+it emits `id` / `name` / `owned_by` / `context_window` / `available` /
+`supported_parameters` and nothing more. So capability is resolved in three
+tiers, most trustworthy first, and the tier that decided is reported to the UI
+so a guess never masquerades as a fact:
+
+1. **`VISION_MODELS` env override.** A comma-separated list of model ids. The
+   operator's word, and it wins over everything — including a metadata flag
+   saying otherwise. This is the escape hatch when the heuristics below are
+   wrong in either direction.
+2. **Explicit metadata on the catalog row**, probed defensively across every
+   spelling relays are known to use: a boolean `vision` / `supports_vision` /
+   `multimodal` / `image_input`, an OpenAI-style `modalities: ["text","image"]`,
+   an OpenRouter-style `modality: "text+image->text"` (input side only) or
+   `architecture.input_modalities`, or an `image` entry in a capability list.
+   If your router starts advertising capability, it is believed immediately —
+   no change needed here.
+3. **Inference from the model id**, mirroring the rules FreeLLMAPI uses to seed
+   its own `supports_vision` column (`gemini*`, `llama-4` / Scout / Maverick,
+   `gpt-4o` / `4.1` / `5`, `glm-4.6v`, `*-vl`, `pixtral`, `llava`, `aya-vision`,
+   `command-a-vision`, …), minus embedding/rerank/guard models that merely
+   *sound* like vision models. Rules rather than a pinned id list, because
+   catalog ids churn.
+
+Tier 3 is a heuristic and is treated as one. It is deliberately conservative:
+a false negative is a clear error message, while a false positive posts an
+image to a model that either 400s or silently ignores it and then answers
+confidently about nothing.
+
+The resolved set is cached for `VISION_CAPABILITY_TTL_MS` (default 5 min),
+keyed on the router URL *and* the configured panel, with concurrent lookups
+collapsed into one catalog listing — the same shape as the `/api/health` probe
+cache, and for the same reason: the router is a shared resource. A catalog
+listing that fails is not fatal; capability falls back to id inference alone
+and the response says so.
+
+When a message carries images, the panel is narrowed to the vision-capable
+members **before** the SSE stream opens, and the run emits a `vision` event
+(`{ imageCount, visionAgentCount, totalAgentCount, basis, catalogError? }`)
+so a 2-of-28 run never reads as 26 silent failures.
+
+### Getting more vision models
+
+Add a vision-capable provider to your FreeLLMAPI router (Google/Gemini is the
+broadest free option; Llama 4 Scout/Maverick on a provider whose adapter
+forwards images also works), then re-run `npm run generate-agents`. Note that
+some providers' adapters flatten message content to text, which strips images
+even from a model that could otherwise see — capability is a property of the
+model *and* the path to it.
+
 ## Tests
 
 ```bash
@@ -442,7 +568,13 @@ with a mocked FreeLLMAPI client: fan-out, partial failure, total failure,
 SSE event ordering), `server/rateLimit.js`, `server/imageClient.js` and
 `/api/image` (both response shapes against a stub router, the byte caps,
 the timeout path, the per-endpoint rate limit, and the friendly-error
-mapping including `no_image_model`), and `/api/chat`'s request
+mapping including `no_image_model`), `server/vision.js` (size caps,
+data-URL validation, capability detection across all three tiers, the
+cached lookup's TTL/keying, multimodal message assembly, and the
+no-vision-model failure path — plus the one-survivor scoring path a
+narrowed panel exercises), `server/contextAssembly.js` (ordering and
+budget arbitration when several features contribute context to one
+request), and `/api/chat`'s request
 validation. They never touch the network.
 
 ## Remote deployment

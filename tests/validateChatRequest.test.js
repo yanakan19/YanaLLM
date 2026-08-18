@@ -42,3 +42,41 @@ describe('validateChatRequest', () => {
     expect(validateChatRequest({ message: 'hi', evil: true })).toEqual({ message: 'hi' });
   });
 });
+
+describe('validateChatRequest — images', () => {
+  const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==';
+
+  it('leaves the return shape untouched when no images are attached', () => {
+    expect(validateChatRequest({ message: 'hi' })).toEqual({ message: 'hi' });
+    expect(validateChatRequest({ message: 'hi', images: [] })).toEqual({ message: 'hi' });
+    expect(validateChatRequest({ message: 'hi', images: null })).toEqual({ message: 'hi' });
+  });
+
+  it('returns the images alongside the message when they are attached', () => {
+    expect(validateChatRequest({ message: 'what is this?', images: [PNG] })).toEqual({
+      message: 'what is this?',
+      images: [PNG],
+    });
+  });
+
+  it('accepts an image with no text, substituting a default prompt', () => {
+    expect(validateChatRequest({ message: '   ', images: [PNG] })).toEqual({
+      message: 'Describe this image.',
+      images: [PNG],
+    });
+  });
+
+  it('still rejects an empty message when nothing is attached', () => {
+    expect(err({ message: '   ', images: [] }).body.error).toBe('empty_message');
+  });
+
+  it('surfaces the image validation error verbatim', () => {
+    expect(err({ message: 'hi', images: 'not-an-array' }).body.error).toBe('invalid_images');
+    expect(err({ message: 'hi', images: ['http://example.com/a.png'] }).body.error).toBe('invalid_image');
+    expect(err({ message: 'hi', images: ['data:image/svg+xml;base64,QUJD'] }).status).toBe(415);
+  });
+
+  it('checks images before the message length, so both errors stay reachable', () => {
+    expect(err({ message: 'x'.repeat(4001), images: ['nope'] }).body.error).toBe('invalid_image');
+  });
+});

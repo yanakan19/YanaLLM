@@ -21,6 +21,9 @@
       <button type="button" id="mode-image" class="mode" data-mode="image" aria-pressed="false">🎨 Image</button>
     </div>
 
+    <div id="attachments" class="attachments" hidden></div>
+    <div id="attach-error" class="attach-error" hidden role="alert"></div>
+
     <form id="composer" class="composer">
       <div class="composer-row code-controls">
         <label class="mode-toggle">
@@ -33,6 +36,16 @@
         <span class="mode-note" title="This app writes code. It never runs it.">writes code — never runs it</span>
       </div>
       <div class="composer-row">
+        <input
+          id="file-input"
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          hidden
+        />
+        <button id="attach" type="button" class="attach-btn" title="Attach an image" aria-label="Attach an image">
+          🖼
+        </button>
         <input id="input" type="text" placeholder="Ask something…" autocomplete="off" />
         <button type="submit">Send</button>
       </div>

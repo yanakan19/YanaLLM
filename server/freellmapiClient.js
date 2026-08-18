@@ -146,6 +146,70 @@ export async function callAgentModel({ baseUrl, apiKey, model, messages }) {
 }
 
 /**
+ * Builds the `content` field of a user turn.
+ *
+ * Stays a PLAIN STRING when there are no images — that is the shape every
+ * existing caller (and every existing test) depends on, and a text-only
+ * request must look byte-for-byte the way it always has. As soon as an image
+ * is attached it becomes OpenAI's multimodal parts array,
+ * `[{type:"text"}, {type:"image_url", image_url:{url}}, …]`, which is what
+ * FreeLLMAPI normalises and what its vision routing keys on.
+ *
+ * The text part is emitted first and omitted entirely when empty, matching
+ * FreeLLMAPI's own Playground (client/src/lib/attachments.ts).
+ */
+export function toMessageContent(text, images = []) {
+  if (!Array.isArray(images) || images.length === 0) return text;
+  return [
+    ...(text ? [{ type: 'text', text }] : []),
+    ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+  ];
+}
+
+/**
+ * Lists the router's model catalog (GET /v1/models) and returns the parsed
+ * body. Distinct from probeRouter, which deliberately does NOT parse: there,
+ * a body-shape change must not read as an outage; here, the body IS the point.
+ *
+ * Never throws. Returns { ok: true, payload } or { ok: false, error, errorCode }.
+ */
+export async function listModels({ baseUrl, apiKey, timeoutMs = ROUTER_PROBE_TIMEOUT_MS }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw tagged(classifyHttpStatus(res.status), `HTTP ${res.status}: ${body.slice(0, 200)}`);
+    }
+    let payload;
+    try {
+      payload = await res.json();
+    } catch {
+      throw tagged(ErrorCodes.MALFORMED_RESPONSE, 'model catalog was not valid JSON');
+    }
+    return { ok: true, payload };
+  } catch (err) {
+    const errorCode = classifyThrownError(err);
+    return {
+      ok: false,
+      errorCode,
+      error:
+        errorCode === ErrorCodes.TIMEOUT && err?.name === 'AbortError'
+          ? `router did not list its models within ${timeoutMs}ms`
+          : String(err?.message ?? err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Cheapest real proof that the router is up and our key is accepted:
  * GET /v1/models. It is a catalog listing, not an inference call, so it
  * spends no model quota — unlike callAgentModel, which is why this is a

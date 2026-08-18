@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-vi.mock('../server/freellmapiClient.js', () => ({
+// Only callAgentModel is stubbed. The rest of the module stays real —
+// council.js also uses toMessageContent to build the user turn, and stubbing
+// that away would mean testing messages the app never actually sends.
+vi.mock('../server/freellmapiClient.js', async (importOriginal) => ({
+  ...(await importOriginal()),
   callAgentModel: vi.fn(),
 }));
 
