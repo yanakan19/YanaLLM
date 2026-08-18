@@ -208,6 +208,125 @@ with a mocked FreeLLMAPI client: fan-out, partial failure, total failure,
 SSE event ordering), `server/rateLimit.js`, and `/api/chat`'s request
 validation. They never touch the network.
 
+The Workspaces & Skills feature adds `tests/workspaceGitUrl.test.js` (every
+rejected transport, argument-injection and SSRF shape), `workspaceArchive`
+(zip-slip against real hand-built archives, symlink refusal, zip-bomb caps),
+`workspaceIndex` (exclude/binary filtering and retrieval relevance on a
+fixture tree, plus context-budget truncation), `workspaceRegistry` (TTL and
+eviction on an injected clock), `workspaceSkills` (the store → list → use
+path with the council mocked) and `workspaceEndpoints`. These never touch the
+network either — the one thing they cannot cover offline is a real `git
+clone`, which was verified separately by hand.
+
+## Workspaces & Skills
+
+Bring a repository or a large file into the chat's context, ask questions
+about it, and distil what you learn into a reusable prompt pack.
+
+### What a "skill" is — and what it is not
+
+A skill is a **prompt pack**: a system-prompt fragment plus a few reference
+excerpts, produced by running the council once and keeping the winning
+answer. Referencing a skill later prepends those saved strings to your
+request.
+
+**No model is trained, fine-tuned, or modified in any way.** Nothing is sent
+anywhere to be learned from, no weights are touched, and a skill has no
+effect on any model outside the single request that references it. This is
+prompt-pack distillation. Delete a skill and every trace of it is gone.
+`GET /api/skills` says as much in its own payload (`"kind": "prompt-pack"`,
+`"trainsModels": false`) so nobody integrating against this API can come away
+with the wrong idea.
+
+### Adding a workspace
+
+```bash
+# a public repository (https only)
+curl -X POST localhost:4000/api/workspace \
+  -H 'Content-Type: application/json' \
+  -d '{"gitUrl":"https://github.com/expressjs/cors"}'
+
+# or a zip / tar / tar.gz upload (any non-JSON Content-Type)
+curl -X POST 'localhost:4000/api/workspace?name=my-project' \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @project.zip
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/workspace` | Index a repo (`{ gitUrl }`) or an uploaded archive (raw body) |
+| `GET /api/workspaces` | List indexed workspaces + registry budget |
+| `GET /api/workspace/:id` | One workspace's summary and file manifest |
+| `DELETE /api/workspace/:id` | Forget a workspace now |
+| `POST /api/skill` | Distil a skill (`{ name, description, workspaceId }` or `{ …, text }`) |
+| `GET /api/skills` | List stored skills |
+| `DELETE /api/skill/:id` | Forget a skill |
+
+`POST /api/chat` accepts two optional extra fields:
+
+```jsonc
+{ "message": "how are preflight requests handled?",
+  "workspaceId": "…",        // retrieve from this workspace
+  "skillIds": ["…"] }        // prepend these prompt packs
+```
+
+Both are optional and absent by default: a request with neither behaves
+exactly as it did before. When a workspace is attached, the stream carries an
+extra `workspace` SSE event listing the files the answer was actually
+grounded in, alongside the usual `status` splashes ("Searching 17 indexed
+files…", "Reading 2 files…").
+
+### How retrieval works
+
+Indexing walks the tree, skipping `.git`, `node_modules` and friends,
+anything matching the repo's `.gitignore`, files with binary extensions,
+files containing a NUL byte in their first 8KB, and files over a size cap.
+What survives becomes a manifest plus an inverted index over 60-line chunks.
+
+Queries are scored with BM25 over that index, plus a bonus when a query word
+appears in the **file path** (filenames are the most reliable topic labels a
+repo has) and a bonus for covering more distinct query terms. The top files
+are packed into labelled blocks — `=== FILE: lib/index.js (lines 121-180,
+javascript) ===` — under a hard character budget, and the model is told to
+cite paths and to say plainly when the answer is not in what it was given.
+
+### Honest limits
+
+- **Workspaces and skills are ephemeral.** They live in memory only. A
+  restart, a redeploy, or a Fly machine move loses every one of them. Fly
+  disks are ephemeral too, and the cloned checkout is deleted as soon as it
+  has been indexed — nothing is persisted anywhere.
+- **The registry is bounded** by a TTL, a total-byte budget, and an entry
+  count. When it fills, the least recently used workspace is evicted. A
+  workspace can therefore disappear mid-session; the API says so explicitly
+  rather than answering as though it were still there.
+- **Retrieval is keyword matching, not semantic search.** Ask about "rate
+  limiting" and it finds files containing those words; ask about "throttling"
+  when the code says "rate limit" and it may not. There are no embeddings —
+  v1 is deliberately deterministic, free, and offline. Word questions using
+  the vocabulary you expect the code itself to use.
+- **Only excerpts reach the model, never whole files.** The context budget is
+  strict, because every character is multiplied by ~28 upstream calls. Every
+  omission is marked visibly in the context so the panel can tell it is
+  working from a fragment.
+- **This reads code. It never runs it.** Nothing from a workspace is
+  executed, evaluated, installed, or built. No `npm install`, no scripts, no
+  sandbox — the files are read as text and nothing more.
+- **Public repositories only, over https.** `git://`, `ssh://`, `file://` and
+  `ext::` are refused, as are URLs pointing at loopback, private, or
+  link-local addresses. Private repos fail with a clear message instead of
+  prompting for credentials.
+- **Archive uploads are size-capped and path-checked.** Entries that would
+  escape the extraction directory (zip-slip), symlinks, and oversize members
+  are skipped rather than written.
+
+Relevant environment variables: `WORKSPACE_TTL_MS`,
+`WORKSPACE_REGISTRY_MAX_BYTES`, `WORKSPACE_REGISTRY_MAX_ENTRIES`,
+`WORKSPACE_MAX_UPLOAD_BYTES`, `WORKSPACE_MAX_FILE_BYTES`,
+`WORKSPACE_MAX_FILES`, `WORKSPACE_CONTEXT_CHARS`, `WORKSPACE_TOP_K`,
+`WORKSPACE_CLONE_TIMEOUT_MS`, `WORKSPACE_ALLOWED_GIT_HOSTS`,
+`INGEST_RATE_LIMIT_MAX`, `MAX_SKILLS_PER_CHAT`.
+
 ## Remote deployment
 
 See `deploy/fly/` for Fly.io configs (no VCN/networking setup required,
