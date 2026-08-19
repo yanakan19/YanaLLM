@@ -79,6 +79,15 @@ export async function startApp({ answer = PLAIN_ANSWER, env = {} } = {}) {
   process.env.FREELLMAPI_BASE_URL = router.url;
   process.env.FREELLMAPI_API_KEY = 'stub-key';
   process.env.SEARCH_PROVIDER = 'none';
+  // SEAM (feat/synth). The whole browser suite shares one server and one
+  // client IP, so every `it` that submits the composer spends from the SAME
+  // chat rate-limit bucket (default 10 per 60s). The suite was already at 9
+  // sends — one test away from a 429 that surfaces not as a rate-limit
+  // assertion but as an unrelated "the answer never rendered" timeout, which
+  // is exactly how it showed up when this branch added more. Raised here
+  // rather than per-test so the next feature branch does not rediscover it.
+  // `env` still overrides, so a test that WANTS to hit the limit can.
+  process.env.RATE_LIMIT_MAX = '1000';
   for (const [key, value] of Object.entries(env)) process.env[key] = value;
 
   const { app } = await import('../server/index.js');

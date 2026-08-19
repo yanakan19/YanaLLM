@@ -6,6 +6,10 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { runCouncil } from './council.js';
+// SEAM (feat/synth): both features live entirely in their own modules; this
+// file only routes to them.
+import { runSynthesis, SYNTHESIS_ENABLED_BY_DEFAULT, SYNTHESIS_TOP_N, JUDGE_MODEL } from './synthesis.js';
+import { runFast, FAST_MODEL } from './fastMode.js';
 import { createRateLimiter } from './rateLimit.js';
 import { resolveTrustProxy, resolveClientIpHeader, resolveClientIp } from './clientIp.js';
 import { probeRouter, listModels } from './freellmapiClient.js';
@@ -359,6 +363,19 @@ app.get(
       // `browser: true` will be honoured at all.
       webBrowserEnabled: WEB_ACCESS_ENABLED && BROWSER_ENABLED,
       webBrowserDefault: WEB_ACCESS_ENABLED && BROWSER_ENABLED && BROWSER_RENDER_BY_DEFAULT,
+      // SEAM (feat/synth). Judge synthesis and fast mode, so the UI can offer
+      // them honestly (and say what the server default is) rather than
+      // hardcoding assumptions of its own.
+      synthesis: {
+        enabled: true,
+        // Whether a request that says nothing about it gets synthesis.
+        defaultOn: SYNTHESIS_ENABLED_BY_DEFAULT,
+        judgeModel: JUDGE_MODEL,
+        topN: SYNTHESIS_TOP_N,
+        // Stated plainly: this is the concrete price of ticking the box.
+        extraModelCallsPerQuestion: 1,
+      },
+      fastMode: { enabled: true, model: FAST_MODEL },
       workspacesEnabled: true,
       // MERGE NOTE: feat/workspace called this `maxUploadBytes`, which is
       // already taken by feat/files' per-DOCUMENT cap above and means something
@@ -392,7 +409,12 @@ app.get(
 // THIS text) rather than how the answer is scored; `screen` stays a flag
 // because it is orthogonal to every mode — a notes-mode or code-mode run can
 // be screened too.
-export const CHAT_MODES = ['chat', 'code', 'notes', 'rewrite'];
+//
+// SEAM (feat/synth): `fast` joins them for the same reason — it changes what
+// is being asked for (one model's answer, not the council's) rather than how
+// the answer is scored, and it is mutually exclusive with every other mode by
+// construction.
+export const CHAT_MODES = ['chat', 'code', 'notes', 'rewrite', 'fast'];
 
 /** Cap on the free-text module/subject label notes mode puts in the header. */
 export const MAX_NOTES_SUBJECT_CHARS = 120;
@@ -704,6 +726,59 @@ export function validateChatRequest(body) {
   }
   const screening = mode === 'rewrite' ? true : screen;
 
+  // --- judge synthesis & fast mode (feat/synth) ----------------------------
+  // SEAM (feat/synth). Absent-key like everything else: `{ message }` stays
+  // exactly `{ message }`, so `synthesize` appears only when the caller
+  // actually supplied it. When it is absent the server applies its own
+  // SYNTHESIS_ENABLED default at request time — that decision belongs to the
+  // route, not to this pure validator, which must not read env to stay
+  // testable.
+  //
+  // The combination rules below are ENFORCED with a 400 rather than being
+  // silently ignored, because both flags cost real quota and a caller that
+  // asked for something incoherent deserves to be told.
+  const { synthesize } = body;
+  if (synthesize !== undefined && typeof synthesize !== 'boolean') {
+    return {
+      error: {
+        status: 400,
+        body: { error: 'invalid_synthesize', message: 'synthesize must be a boolean when present.' },
+      },
+    };
+  }
+
+  if (mode === 'fast') {
+    // Fast mode is ONE call: no fan-out, so nothing to synthesise from.
+    if (synthesize === true) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'synthesis_requires_council',
+            message:
+              'synthesize: true needs a council to combine answers from, and mode: "fast" runs a single model. ' +
+              'Drop one of the two.',
+          },
+        },
+      };
+    }
+    // Screening's payload is a per-agent panel column over the scoring
+    // matrix; fast mode never scores, so there is no panel to report.
+    if (screen === true) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'screen_requires_council',
+            message:
+              'screen: true reports a per-agent panel from the scoring matrix, and mode: "fast" does not score. ' +
+              'Use mode "chat" to screen an answer.',
+          },
+        },
+      };
+    }
+  }
+
   // --- attachments ---------------------------------------------------------
   // MERGE NOTE: adapted from feat/files, which returned `uploadIds: []` on
   // every request. Under the absent-key convention documented above the key
@@ -805,7 +880,10 @@ export function validateChatRequest(body) {
     ...(mode === 'code' ? { mode, language } : {}),
     ...(mode === 'notes' ? { mode, notesFormat, ...(notesSubject === undefined ? {} : { notesSubject }) } : {}),
     ...(mode === 'rewrite' ? { mode } : {}),
+    // SEAM (feat/synth): fast mode carries no options of its own.
+    ...(mode === 'fast' ? { mode } : {}),
     ...(screening === undefined ? {} : { screen: screening }),
+    ...(synthesize === undefined ? {} : { synthesize }),
     ...(images.length > 0 ? { images } : {}),
     ...(uploadIds.length > 0 ? { uploadIds } : {}),
     ...(web === undefined ? {} : { web }),
@@ -1250,6 +1328,14 @@ app.post(
 
       const isCode = validated.mode === 'code';
       const isNotes = validated.mode === 'notes';
+      // SEAM (feat/synth). `synthesize` absent => the operator's global
+      // default (SYNTHESIS_ENABLED); explicitly supplied => the caller wins,
+      // in both directions. Off by default because it costs +1 model call per
+      // question on a shared free-tier quota. Fast mode never synthesises —
+      // validateChatRequest already 400s the explicit combination, so this is
+      // just belt and braces for the env-default path.
+      const wantsSynthesis =
+        validated.mode !== 'fast' && (validated.synthesize ?? SYNTHESIS_ENABLED_BY_DEFAULT) === true;
       // Screening is orthogonal to mode, and rewrite mode forces it on (see
       // validateChatRequest).
       const wantsScreen = validated.screen === true;
@@ -1361,12 +1447,32 @@ app.post(
         },
       ]);
 
-      const result = await runCouncil({
-        question: isRewrite ? buildRewriteQuestion(rewriteSource, validated.message) : validated.message,
-        images,
-        config: { baseUrl, apiKey, models: panel },
-        systemPrompt: context.systemPrompt,
-        extraContext: context.extraContext,
+      const councilQuestion = isRewrite
+        ? buildRewriteQuestion(rewriteSource, validated.message)
+        : validated.message;
+
+      // SEAM (feat/synth). Fast mode short-circuits the whole council: one
+      // call, no fan-out, no scoring, no synthesis. The assembled `context`
+      // still applies, so attachments/workspace/web behave the same — fast
+      // mode trades the panel for speed, not the grounding.
+      if (validated.mode === 'fast') {
+        const fast = await runFast({
+          question: councilQuestion,
+          images,
+          config: { baseUrl, apiKey },
+          systemPrompt: context.systemPrompt,
+          extraContext: context.extraContext,
+          onEvent: send,
+        });
+        send({ type: 'result', result: fast });
+        return;
+      }
+
+      // SEAM (feat/synth): hoisted out of the runCouncil() call (it used to be
+      // spread inline) so the synthesis pass can be handed the IDENTICAL
+      // object — the safety comparison is only meaningful if the judge's
+      // answer is scored on exactly the criteria the panel was scored on.
+      const scoring = {
         // ONE `scoring` object, assembled once. Two independent axes, exactly
         // as criteriaFor() composes them: MODE picks the base criteria set
         // (code or notes), and screening layers `naturalness` on top of
@@ -1379,29 +1485,63 @@ app.post(
         //
         // Absent entirely when none of the three applies, so an ordinary chat
         // run still reaches scoreAndRank with `{}` exactly as before.
-        ...(isCode || isNotes || wantsScreen
+        ...(isCode ? { mode: 'code', language: validated.language } : {}),
+        ...(isNotes
           ? {
-              scoring: {
-                ...(isCode ? { mode: 'code', language: validated.language } : {}),
-                ...(isNotes
-                  ? {
-                      mode: 'notes',
-                      notesFormat: validated.notesFormat,
-                      sourceText: sourceMaterialFor(attachments, augmentation, webContext),
-                    }
-                  : {}),
-                ...(wantsScreen ? { naturalness: true } : {}),
-              },
+              mode: 'notes',
+              notesFormat: validated.notesFormat,
+              sourceText: sourceMaterialFor(attachments, augmentation, webContext),
             }
           : {}),
+        ...(wantsScreen ? { naturalness: true } : {}),
+      };
+
+      const result = await runCouncil({
+        question: councilQuestion,
+        images,
+        config: { baseUrl, apiKey, models: panel },
+        systemPrompt: context.systemPrompt,
+        extraContext: context.extraContext,
+        // Absent entirely when none of the three applies, so an ordinary chat
+        // run still reaches scoreAndRank with `{}` exactly as before.
+        ...(isCode || isNotes || wantsScreen ? { scoring } : {}),
         onEvent: send,
       });
+
+      // SEAM (feat/synth). The optional judge pass. It runs AFTER ranking and
+      // never throws: on any failure — no quorum, judge unreachable/429/
+      // timeout, or a synthesised answer that scores below the winner — it
+      // returns used:false and the pick-best winner stands. See
+      // server/synthesis.js for the safety property.
+      if (wantsSynthesis && result.ok) {
+        result.synthesis = await runSynthesis({
+          question: councilQuestion,
+          matrix: result.matrix,
+          winner: result.winner,
+          config: { baseUrl, apiKey },
+          systemPrompt: context.systemPrompt,
+          extraContext: context.extraContext,
+          scoring,
+          onEvent: send,
+        });
+      }
+
+      // THE ANSWER THE USER READS. Every payload derived from "the answer"
+      // below (code blocks, the notes document, the screening card, the
+      // rewrite before/after) must be derived from THIS, not from
+      // result.winner.content — otherwise a synthesised run would show the
+      // user one answer and a set of parsed code files from a different one.
+      // result.winner is deliberately left untouched so the scoring matrix
+      // stays exactly the panel's.
+      const finalContent = result.ok
+        ? (result.synthesis?.used ? result.synthesis.content : result.winner.content)
+        : null;
 
       // Attach the parsed files to the final `result` payload rather than
       // inventing a new SSE event — other branches are adding events and the
       // fewer new names, the fewer merge collisions.
       if (isCode && result.ok) {
-        const { prose, blocks } = extractCodeBlocks(result.winner.content);
+        const { prose, blocks } = extractCodeBlocks(finalContent);
         result.code = {
           mode: 'code',
           requestedLanguage: validated.language,
@@ -1416,7 +1556,7 @@ app.post(
       // existing `result` event — the code-mode pattern. See the SSE EVENT
       // TAXONOMY note above.
       if (isNotes && result.ok) {
-        result.notes = buildNotesDocument(result.winner.content, {
+        result.notes = buildNotesDocument(finalContent, {
           format: validated.notesFormat,
           subject: validated.notesSubject ?? null,
         });
@@ -1427,7 +1567,7 @@ app.post(
       // until the answer does. Same rule as code mode's parsed blocks; see the
       // SSE EVENT TAXONOMY note above.
       if (wantsScreen && result.ok) {
-        const winner = runDetection(result.winner.content);
+        const winner = runDetection(finalContent);
         result.screening = {
           ...winner,
           // The naturalness criterion already scored every panel answer, so
