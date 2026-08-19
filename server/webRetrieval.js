@@ -382,8 +382,11 @@ export async function checkUrlAllowed(rawUrl, options = {}) {
  * without it the socket would do its own second lookup, and a name that
  * answered publicly during the check could answer 127.0.0.1 microseconds
  * later during the connect.
+ *
+ * Exported so server/browserFetch.js's guard proxy can pin ITS upstream
+ * sockets with the identical mechanism rather than growing a second copy.
  */
-function pinnedLookup(addresses) {
+export function pinnedLookup(addresses) {
   return (hostname, opts, callback) => {
     const cb = typeof opts === 'function' ? opts : callback;
     const options = typeof opts === 'function' ? {} : opts || {};
@@ -1051,6 +1054,10 @@ export async function gatherWebContext(options = {}) {
     allowPrivateAddresses = false,
     routerBaseUrl,
     env = process.env,
+    // Opt-in browser rendering. See the ESCALATION note below and the module
+    // header of server/browserFetch.js for what it does and does not promise.
+    renderJs = false,
+    browserOptions = {},
     // Injected in tests so orchestration can be exercised without a network.
     deps = {},
   } = options;
@@ -1065,11 +1072,68 @@ export async function gatherWebContext(options = {}) {
     allowPrivateAddresses,
     routerBaseUrl,
   };
+  // The browser transport deliberately does NOT inherit maxBytes: that cap is
+  // per response, and a real page load is many responses. browserFetch.js has
+  // its own whole-page budget.
+  const browserFetchOptions = {
+    maxRedirects,
+    maxChars: pageMaxChars,
+    allowPrivateAddresses,
+    routerBaseUrl,
+    ...browserOptions,
+  };
 
   const explicit = extractUrls(message, maxSources);
   const sources = [];
   const notes = [];
   let searchStatus = 'skipped';
+
+  // ---- ESCALATION -------------------------------------------------------
+  // The fetch path stays the default and runs first, always. The browser is
+  // reached for only when the cheap read came back empty or suspiciously thin
+  // — which is exactly the JS-rendered-page case it exists for. A page that
+  // reads fine without a browser never pays for one, which matters a great
+  // deal on a 512MB VM. If the browser is not available (Playwright absent,
+  // no Chromium, launch refused) the fetch result is kept and a note is added;
+  // nothing errors.
+  let browserRenderer = deps.fetchUrlWithBrowser ?? undefined;
+  let browserNoted = false;
+  const resolveRenderer = async () => {
+    if (browserRenderer !== undefined) return browserRenderer;
+    try {
+      const mod = await import('./browserFetch.js');
+      browserRenderer = (await mod.browserAvailable()) ? mod.fetchUrlWithBrowser : null;
+    } catch {
+      browserRenderer = null;
+    }
+    return browserRenderer;
+  };
+
+  const readPage = async (url) => {
+    const plain = await doFetch(url, fetchOptions);
+    if (!renderJs) return plain;
+    const thin = plain.ok
+      ? String(plain.text ?? '').trim().length < (browserOptions.minChars ?? 400)
+      : plain.errorCode === 'empty_extraction';
+    if (!thin) return plain;
+
+    const render = await resolveRenderer();
+    if (!render) {
+      if (!browserNoted) {
+        notes.push('browser rendering was requested but is unavailable — used the plain fetch');
+        browserNoted = true;
+      }
+      return plain;
+    }
+    onStatus('Rendering the page in a browser…');
+    const rendered = await render(url, browserFetchOptions);
+    if (rendered.ok) return rendered;
+    if (!browserNoted && rendered.errorCode === 'browser_unavailable') {
+      notes.push(`browser rendering unavailable (${rendered.reason}) — used the plain fetch`);
+      browserNoted = true;
+    }
+    return plain;
+  };
 
   const readOne = async (url) => {
     let host = url;
@@ -1077,7 +1141,7 @@ export async function gatherWebContext(options = {}) {
       host = new URL(url).hostname;
     } catch { /* show the raw string */ }
     onStatus(`Reading ${host}…`);
-    const page = await doFetch(url, fetchOptions);
+    const page = await readPage(url);
     sources.push(page);
     if (!page.ok) notes.push(`${host}: ${page.reason ?? page.errorCode}`);
     return page;

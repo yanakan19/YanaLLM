@@ -51,6 +51,9 @@ import { createUploadStore, UPLOAD_TTL_MS } from './uploadStore.js';
 import { extractText, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from './fileExtract.js';
 import { buildAttachmentContext, MAX_ATTACHMENT_PROMPT_CHARS } from './promptAttachments.js';
 import { gatherWebContext, extractUrls, resolveSearchProvider, WEB_ACCESS_ENABLED } from './webRetrieval.js';
+// Importing this module does NOT load Playwright: browserFetch.js imports it
+// lazily, inside the call, and works out of the way when it is absent.
+import { BROWSER_ENABLED, BROWSER_RENDER_BY_DEFAULT } from './browserFetch.js';
 import { registry } from './workspace/registry.js';
 // MERGE NOTE: feat/workspace and feat/files each export a MAX_UPLOAD_BYTES and
 // they mean DIFFERENT things — a workspace archive (repo tarball) versus a
@@ -341,6 +344,11 @@ app.get(
       // say honestly which search provider is behind it.
       webEnabled: WEB_ACCESS_ENABLED,
       webSearchProvider: WEB_ACCESS_ENABLED ? resolveSearchProvider().provider : 'none',
+      // Browser rendering is a TRANSPORT, not a feature surface: there is no
+      // UI for it on purpose. Advertised so an API client can tell whether
+      // `browser: true` will be honoured at all.
+      webBrowserEnabled: WEB_ACCESS_ENABLED && BROWSER_ENABLED,
+      webBrowserDefault: WEB_ACCESS_ENABLED && BROWSER_ENABLED && BROWSER_RENDER_BY_DEFAULT,
       workspacesEnabled: true,
       // MERGE NOTE: feat/workspace called this `maxUploadBytes`, which is
       // already taken by feat/files' per-DOCUMENT cap above and means something
@@ -733,6 +741,16 @@ export function validateChatRequest(body) {
     };
   }
 
+  // Browser rendering: a TRANSPORT choice for the same web retrieval, not a
+  // separate capability. Absent-key convention as everywhere else, and the
+  // server still decides whether to honour it (WEB_BROWSER_ENABLED).
+  const { browser } = body;
+  if (browser !== undefined && typeof browser !== 'boolean') {
+    return {
+      error: { status: 400, body: { error: 'invalid_browser', message: 'browser must be a boolean when present.' } },
+    };
+  }
+
   // --- workspace & skills --------------------------------------------------
   // Already absent-key on its own branch; unchanged here.
   const { workspaceId, skillIds } = body;
@@ -781,6 +799,7 @@ export function validateChatRequest(body) {
     ...(images.length > 0 ? { images } : {}),
     ...(uploadIds.length > 0 ? { uploadIds } : {}),
     ...(web === undefined ? {} : { web }),
+    ...(browser === undefined ? {} : { browser }),
     ...(workspaceId === undefined ? {} : { workspaceId: workspaceId.trim() }),
     ...(normalisedSkillIds === undefined ? {} : { skillIds: normalisedSkillIds }),
   };
@@ -1259,6 +1278,12 @@ app.post(
           // Flag off + URL present => the user pasted a link, not a request
           // to go searching.
           explicitUrlsOnly: validated.web !== true && typedUrls.length > 0,
+          // Same retrieval, different transport. Only reachable when the
+          // deployment turned Chromium on; when it is on but the browser is
+          // missing at runtime, gatherWebContext keeps the fetch result and
+          // notes why rather than failing the round.
+          renderJs:
+            BROWSER_ENABLED && (validated.browser === true || (BROWSER_RENDER_BY_DEFAULT && validated.browser !== false)),
           ...(contextShares.web ? { contextMaxChars: contextShares.web } : {}),
           onStatus: (message) => send({ type: 'status', message }),
         });

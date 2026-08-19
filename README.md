@@ -966,6 +966,10 @@ the original exact-shape `toEqual` assertions in
 `tests/validateChatRequest.test.js` still pass unmodified. Downstream code
 reads `validated.uploadIds ?? []` and `validated.web === true`.
 
+`browser` (boolean) joins them: it selects the browser TRANSPORT for web
+retrieval, not a different feature, and the server ignores it unless
+`WEB_BROWSER_ENABLED=true`. See "Browser rendering" under Web access.
+
 ## Composing context
 
 Several features can each want a say in the prompt for one question: code
@@ -1172,13 +1176,124 @@ Note that this module connects **directly** and does not honour `HTTP_PROXY` /
 `HTTPS_PROXY`; address pinning and an egress proxy are mutually exclusive by
 nature. Behind a mandatory egress proxy, retrieval will fail closed.
 
+### Browser rendering (optional, OFF by default)
+
+The extractor above is a regex over whatever HTML arrived. A JavaScript-
+rendered page therefore yields little or nothing — which is stated plainly
+above and is the one thing a browser fixes. `server/browserFetch.js` adds
+Chromium as an **alternative transport** for the same pipeline: same
+extraction, same budgets, same `[Source N]` citations, same contextAssembly
+contribution. It is not a new feature surface and there is no UI for it. If it
+is working, the only user-visible difference is that a JS-heavy page produces
+usable text instead of "no readable text".
+
+Three switches, all off unless a deployment sets them:
+
+| env | default | meaning |
+| --- | --- | --- |
+| `WEB_BROWSER_ENABLED` | `false` | honour `browser: true` on a request at all |
+| `WEB_BROWSER_DEFAULT` | `false` | render every web-enabled request in a browser |
+| `WEB_BROWSER_NO_SANDBOX` | `false` | pass `--no-sandbox` (see below — a real weakening) |
+
+Plus `WEB_BROWSER_TIMEOUT_MS` (15000), `WEB_BROWSER_MAX_BYTES` (4MB across the
+whole page load), `WEB_BROWSER_MAX_CONTEXTS` (2), `WEB_BROWSER_SETTLE_MS`
+(2500) and `WEB_BROWSER_MIN_CHARS` (400).
+
+**The fetch path always runs first.** The browser is reached for only when the
+plain fetch came back empty or thinner than `WEB_BROWSER_MIN_CHARS` — exactly
+the JS-rendered case it exists for. A page that reads fine without a browser
+never pays for one.
+
+**Playwright is an optional dependency, imported lazily.** With
+`playwright-core` absent, or present with no Chromium downloaded, everything
+returns `browser_unavailable`, retrieval keeps the plain-fetch result and adds
+a note, and the round completes normally. `npm test` passes in full on a
+machine with no browser at all — `tests/browserFetch.test.js` simulates the
+absence explicitly.
+
+#### How the SSRF guarantee differs from the fetch path — read this
+
+The fetch path's guarantee is complete: it resolves once, decides on those
+addresses, and pins the socket to them, so DNS rebinding has nowhere to
+happen. **Chromium does its own DNS and its own connections, and Playwright
+exposes no hook to hand it a pinned resolver.** A browser transport therefore
+*cannot* reproduce that guarantee by construction. It can only be boxed in,
+and this one is boxed in three ways at once:
+
+1. **A guard proxy** this process runs on `127.0.0.1`, with credentials
+   generated per request, which Chromium is launched behind. Talking to a
+   proxy, Chromium does not resolve origin hosts at all — it sends
+   `GET http://host/path` or `CONNECT host:443`. The proxy runs the **same**
+   `checkUrlAllowed()` documented above (imported from `webRetrieval.js`,
+   never re-implemented) on every request and every CONNECT, and then opens
+   the upstream socket with the **same** `pinnedLookup()`; for CONNECT it
+   dials the vetted IP literal. So the sockets that carry bytes are pinned
+   exactly as the fetch path's are.
+2. **`--host-resolver-rules=MAP * ~NOTFOUND`** (excluding the proxy's own
+   loopback address), so nothing inside Chromium can resolve a name for
+   itself.
+3. **`context.route()` on every request**, re-validating the full URL in
+   process, counting navigation-redirect hops, and aborting once the byte
+   budget is spent. This is the only layer that sees URLs inside an HTTPS
+   origin.
+
+Residual risk, stated plainly:
+
+* Inside a CONNECT tunnel the proxy sees only `host:port` and ciphertext.
+  Per-URL policy within an allowed HTTPS origin rests on layer 3 alone, which
+  depends on Chromium honestly reporting what it is about to fetch. If the
+  renderer is compromised, layer 3 is compromised with it — layers 1 and 2
+  still hold, so it still cannot reach a private address or an unvetted name.
+* The byte budget on an HTTPS tunnel counts ciphertext, and enforcement is at
+  chunk granularity, so it is a close cap rather than an exact one.
+* Chromium is a large attacker-facing binary that the fetch path simply does
+  not have. A renderer sandbox escape is a class of risk that does not exist
+  for `node:http` plus a regex. That is the real cost of this feature, and it
+  is why it defaults to off — and why `--no-sandbox` is an explicit,
+  documented, non-default choice rather than the usual silent shortcut.
+
+Also enforced: downloads blocked and cancelled, service workers blocked, all
+permissions (geolocation, camera, microphone, notifications) denied, dialogs
+dismissed, images/media/fonts never fetched, one shared browser, one context
+per request always closed in a `finally`, and a hard cap on concurrent
+contexts.
+
+#### Should you deploy it?
+
+**Not to the Fly machine this repo describes.** Measured floor is ~135MB of
+Chromium on a trivial page (250–400MB on a real one) on top of ~80MB of Node,
+against a 512MB machine with no swap; the image grows by roughly 450MB. The
+numbers, what raising the machine would take, and the sandbox story are in
+[`deploy/docker/BROWSER.md`](deploy/docker/BROWSER.md). The default
+`Dockerfile` contains no Chromium; `deploy/docker/Dockerfile.browser` is there
+for a deployment that has decided otherwise.
+
+#### Screenshots → vision: deliberately not done
+
+Chromium can screenshot a page and this app has a vision feature, so the two
+look like a natural fit. They do not compose cleanly, so it was skipped:
+vision routes a question to the *vision-capable subset* of the catalog, which
+on a free router is a handful of models rather than 28. Attaching a screenshot
+to a text question would silently shrink the council for every web-augmented
+question — trading the app's core mechanism for a picture of text the
+extractor already read. Nothing forecloses it later; it just should not ride
+along with a transport change.
+
 ### Dependencies
 
-None. This feature adds no runtime dependency. `html-to-text` was the obvious
+The fetch path adds none. `html-to-text` was the obvious
 candidate and was evaluated and dropped: at v10 it pulls in a `deepmerge-ts`
 version carrying a high-severity advisory, and this repo ships few runtime deps
 in total. For a module whose entire job is touching attacker-influenced URLs, a
 compact extractor that can be read end to end is the better trade.
+
+Browser rendering adds exactly one, `playwright-core`, in
+**`optionalDependencies`** — so `npm ci` on a machine where it will not build
+skips it and the app is unaffected. It is pinned to `~1.56.1` because a
+Playwright minor bump changes which Chromium build it expects, and an image
+that has already downloaded one should not be invalidated by a patch install.
+No browser is downloaded by `npm install`; `deploy/docker/Dockerfile.browser`
+fetches the headless shell explicitly.
 
 ## Workspaces & Skills
 
@@ -1486,6 +1601,47 @@ npm test            # generate-agents self-test + vitest unit tests
 npm run test:unit
 npm run test:watch
 ```
+
+### End-to-end (`npm run test:e2e`)
+
+A Playwright suite that boots the real app against a stub FreeLLMAPI router
+and drives the real front end in a real browser — the first thing that has
+ever executed `public/app.js`. It also exercises the browser web transport
+against a local fixture (a JS-rendered page and an in-page SSRF attempt).
+
+```bash
+npm run test:e2e
+```
+
+It is deliberately **not** part of `npm test`: it needs Chromium, and CI plus
+contributors without a browser must stay green. It lives in `e2e/`, outside
+vitest's default `*.test.js` glob, and has its own `vitest.e2e.config.js`. If
+`playwright-core` or its Chromium build is missing, the suite fails to launch
+rather than pretending to pass — run
+`npx playwright-core install chromium-headless-shell` first.
+
+Three real front-end bugs were found by writing it; each is now a regression
+test, and the fixes carry a comment saying so:
+
+1. **`[hidden]` was inert on most controls.** `app.js` hides things with the
+   `hidden` attribute, but class rules carrying `display` (`.attachments`,
+   `.mode-toggle`, `.composer-row`, `.mode-note`) outrank the UA sheet — so
+   image mode still showed the whole code/notes control row. Two branches had
+   already patched their own element (`.web-toggle[hidden]`,
+   `.drop-overlay[hidden]`) without noticing the general case. Fixed once with
+   `[hidden] { display: none !important; }`.
+2. **A staged image could be attached invisibly.** `setMode` hid the
+   attachment bar on the way into image mode and had no branch that ever
+   showed it again, so an image staged in chat came back invisible — and was
+   still sent with the next question.
+3. **The sub-mode checkboxes stayed live mid-run.** `setBusy` locked the mode
+   buttons and the composer but not Code/Notes/Screen/Web, so they could be
+   changed while the request they described was in flight.
+
+The combination the integrator flagged as most likely to be broken —
+`result.notes` and `result.screening` on one result — turned out to render
+correctly (notes body, then the screening card, then the scoring matrix). It
+is now asserted.
 
 Notes mode adds `tests/notesMode.test.js` (the format allowlist, the prompt's
 carried-over contract, and the absent-key validation), `tests/notesDoc.test.js`

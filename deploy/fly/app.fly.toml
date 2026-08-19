@@ -19,6 +19,12 @@ primary_region = "lhr"
   auto_start_machines = true
   min_machines_running = 1
 
+# DELIBERATELY LEFT AT 512MB. The optional browser web transport does not fit
+# here — measured floor is ~135MB of Chromium on a trivial page and 250-400MB
+# on a real one, on top of ~80MB of Node, with no swap. Enabling it on this
+# machine buys an OOM kill for every user the first time somebody pastes a
+# heavy link. deploy/docker/BROWSER.md has the numbers and what raising this
+# would cost; that is a billing decision, so it is not made here.
 [[vm]]
   memory = "512mb"
   cpu_kind = "shared"
