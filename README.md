@@ -1607,7 +1607,11 @@ npm run test:watch
 A Playwright suite that boots the real app against a stub FreeLLMAPI router
 and drives the real front end in a real browser — the first thing that has
 ever executed `public/app.js`. It also exercises the browser web transport
-against a local fixture (a JS-rendered page and an in-page SSRF attempt).
+against a local fixture (a JS-rendered page and an in-page SSRF attempt), and
+`public/embed.html` in all of its deployment cases: served by the app itself,
+served from a SECOND local origin that is in `CORS_ALLOWED_ORIGINS`, and served
+from a third that is not — the blocked case asserts that the page says "CORS"
+rather than "failed".
 
 ```bash
 npm run test:e2e
@@ -1711,6 +1715,151 @@ contextAssembly contribution composing rather than clobbering) and
 mode over real HTTP with the router mocked, including that the source text
 lands in the user turn and not in a system message). Nothing here reaches the
 network — the detector is fully offline by construction.
+
+## Standalone embed page (`public/embed.html`)
+
+![The embed page, dark](screenshots/embed-dark.png)
+
+One self-contained HTML file that runs a full council against a **deployed
+YanaLLM server**. No build step, no npm import, no CDN, no `<script src>` —
+every byte it needs is inside the file, because the deployment it talks to may
+sit behind an egress policy and a page that half-works because a CDN is
+blocked is worse than one that never depended on it.
+
+**The router key never goes near it.** The page calls this server's
+`/api/config` and `/api/chat`; the `FREELLMAPI_API_KEY` stays in the server's
+environment and only the server ever sends it upstream. There is deliberately
+no endpoint that proxies arbitrary requests to the router, and the page's
+backend field is validated down to an *origin* so it can only ever reach
+`${origin}/api/...` — it cannot be turned into a general-purpose fetcher.
+
+### What it does and doesn't do
+
+It has the signature council experience: the narrated splash sequence, a chip
+per agent as each one answers or fails, the winning answer, and the full
+anonymous scoring matrix — plus the screening and web toggles, shown only when
+`/api/config` says the server offers them.
+
+It deliberately does **not** carry image generation, code mode, notes mode,
+vision or file uploads. Those need Prism, KaTeX, a multipart upload flow and a
+few thousand lines of renderer; none of that survives "one self-contained
+file", and half-rendering a notes document is worse than not offering it. The
+full app at `/` is where those live.
+
+### Three ways to use it
+
+**(a) Served by this app — nothing to configure.**
+
+```
+https://your-app.fly.dev/embed.html
+```
+
+Same-origin, so no CORS is involved at all. The backend field defaults to the
+page's own origin.
+
+**(b) Hosted on another origin** — your own site, a static bucket, an intranet
+page. Copy the single file there, then either type the backend URL into the
+field (it is remembered in `localStorage`) or link it directly:
+
+```
+https://your-site.example/embed.html?api=https://your-app.fly.dev
+```
+
+This needs the server to allow that origin — see CORS below.
+
+**(c) Saved to disk and opened as `file://`.** Supported, but only with an
+explicit server-side opt-in, and there is a real reason to think twice — see
+"The `file://` case".
+
+### CORS
+
+Configurable, **default closed**. With no configuration the middleware in
+`server/cors.js` is a *no-op*: not one CORS header is emitted, `OPTIONS` is
+not intercepted, and the API is same-origin only — exactly as it behaved
+before this existed. Nothing about an existing deployment changes until you
+opt in.
+
+```bash
+# Comma-separated exact origins. Anything not listed is not allowed.
+CORS_ALLOWED_ORIGINS=https://your-site.example,https://staging.your-site.example
+```
+
+Rules the implementation holds to, and why:
+
+- **Never `Access-Control-Allow-Origin: *`.** `/api/chat` spends real upstream
+  quota on a shared free-tier router; a wildcard means every page on the
+  internet can spend it. Exact string matching only — no suffix matching, no
+  regex, so `https://evil-your-site.example` cannot pass as
+  `https://your-site.example`.
+- **Never `Access-Control-Allow-Credentials`.** The app uses no cookies and no
+  auth header, so echoing credentials back would add risk and buy nothing.
+- **`Vary: Origin`** on every response the middleware touches, so a shared
+  cache cannot hand an allowed origin's headers to a disallowed one.
+- **Preflight is answered before the body parser and before the rate
+  limiters**, so an `OPTIONS` never costs a request from anyone's bucket. An
+  allowed preflight gets `204`; a disallowed one gets an explicit `403
+  cors_origin_not_allowed`, so `curl -X OPTIONS -H 'Origin: …'` gives you a
+  diagnosis instead of a riddle.
+- **`Retry-After`, `X-RateLimit-Limit` and `X-RateLimit-Remaining` are
+  exposed**, so a cross-origin page can say "try again in 12s" rather than a
+  bare 429.
+- Only `/api/` is guarded. The static page is public anyway.
+- Entries that are not absolute `http(s)` origins are dropped with a warning
+  at boot rather than silently, and the server logs its cross-origin posture
+  ("closed" or the allowlist) on startup.
+
+### The `file://` case
+
+A page opened straight off disk sends `Origin: null`. So does a sandboxed
+iframe, a `data:` URL, and a redirect chain that lost its origin. **Allowing
+`null` therefore does not mean "allow my laptop" — it means allowing every
+opaque origin on the internet to spend this deployment's quota.** Any local
+HTML file the user opens, and any sandboxed frame on any page they visit, can
+call your `/api/chat`.
+
+It is supported, because "save the file and open it" is a genuinely useful way
+to hand someone the council, but it is your call and never implied:
+
+```bash
+# Opt-in. Off by default. Read the paragraph above first.
+CORS_ALLOW_NULL_ORIGIN=true
+```
+
+Listing the literal string `null` in `CORS_ALLOWED_ORIGINS` does **not** enable
+it — that entry is rejected on purpose, so the dangerous case cannot be turned
+on by something that looks like an ordinary allowlist entry.
+
+If your deployment's quota matters to you, host the page on a real origin
+(case (b)) instead. The page itself says so when a `file://` load is blocked.
+
+### Error messages
+
+The failure modes are named specifically, because the fixes are completely
+different and a generic "request failed" costs hours:
+
+| What happened | What the page says |
+| --- | --- |
+| Origin not in the allowlist | "Blocked by the browser (CORS), not by the server being down", with the exact `CORS_ALLOWED_ORIGINS=…` line to add |
+| `file://` page, no null opt-in | the same, plus what `CORS_ALLOW_NULL_ORIGIN` actually allows |
+| Nothing listening | "Could not reach the backend" |
+| `429` | "Too many council runs — try again in Ns", read from `Retry-After` |
+| `503 not_configured` | "up but has no router configured — an operator has to set those" |
+| `404` | "No YanaLLM API at that URL" |
+
+A blocked cross-origin fetch and a dead backend are indistinguishable in JS —
+both are a `TypeError` with no status, no headers and no body. The page tells
+them apart by re-issuing the probe with `mode: 'no-cors'`: that request is sent
+regardless of CORS policy and resolves iff something answered on the wire, so
+reachable-but-rejected is a CORS problem and unreachable is a connectivity one.
+
+### Backend URL validation
+
+`https` anywhere, or `http` on loopback only (`localhost`, `127.0.0.1`, `::1`)
+— plaintext on the open internet would send the question and the answer in the
+clear. URL credentials are refused. Path, query and hash are **discarded**: only
+the origin is kept, and only `${origin}/api/...` is ever fetched. That last rule
+is the load-bearing one — it is what stops the page from being usable as a
+generic request proxy.
 
 ## Remote deployment
 

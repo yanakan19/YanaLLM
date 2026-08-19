@@ -63,6 +63,7 @@ import { validateGitUrl } from './workspace/gitUrl.js';
 import { sniffArchiveKind } from './workspace/archive.js';
 import { buildChatAugmentation } from './workspace/chatContext.js';
 import { distillSkill, estimateSkillBytes, SKILL_LIMITS } from './workspace/skills.js';
+import { corsFromEnv } from './cors.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -164,6 +165,15 @@ const CLIENT_IP_HEADER = resolveClientIpHeader(process.env.CLIENT_IP_HEADER);
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', TRUST_PROXY);
+
+// Cross-origin access for public/embed.html, hosted somewhere other than this
+// server. DEFAULT CLOSED: with CORS_ALLOWED_ORIGINS unset this middleware is a
+// no-op and the API stays same-origin exactly as before. It is mounted BEFORE
+// express.json so a preflight is answered without parsing a body, and before
+// every route so OPTIONS never reaches a rate limiter. See server/cors.js.
+const corsMiddleware = corsFromEnv(process.env);
+app.use(corsMiddleware);
+
 app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 // express.json() throws on malformed/oversized bodies; without this handler
@@ -1640,6 +1650,17 @@ app.use((err, req, res, next) => {
 if (process.env.NODE_ENV !== 'test') {
   const server = app.listen(PORT, () => {
     console.log(`llm-council listening on http://localhost:${PORT}`);
+    // Say the cross-origin posture out loud at boot: "closed" is the default
+    // and an operator who thinks they opened it should find out here, not from
+    // a browser console on a page they cannot debug.
+    if (corsMiddleware.enabled) {
+      console.log(
+        `[cors] cross-origin API access ENABLED for: ${corsMiddleware.origins.join(', ') || '(none)'}` +
+          (corsMiddleware.allowNullOrigin ? ' + the null origin (file:// pages — CORS_ALLOW_NULL_ORIGIN=true)' : ''),
+      );
+    } else {
+      console.log('[cors] cross-origin API access is closed (same-origin only). Set CORS_ALLOWED_ORIGINS to open it.');
+    }
   });
 
   // Platforms like Fly send SIGTERM on deploy/scale-down. Stop accepting new
