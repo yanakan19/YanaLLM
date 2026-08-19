@@ -1,87 +1,388 @@
+/* ===========================================================================
+   YanaFreeLLM Council — theme
+   ===========================================================================
+
+   ONE token set is the single source of truth. Components never name a colour
+   directly; they name a token. Light mode swaps token VALUES only — there is
+   not a single theme-specific component rule anywhere below the token block.
+   If you ever find yourself writing a second copy of a component's rules for
+   the other theme, the token set is missing a token: add it there instead.
+
+   Theme resolution (see the inline script in index.html and settings.js):
+     * :root                                    dark — the default, and the
+                                                no-JS fallback.
+     * prefers-color-scheme: light, unpinned    light.
+     * [data-theme="light"]                     light, user-pinned.
+     * [data-theme="dark"]                      dark, user-pinned (wins over
+                                                the OS preference).
+
+   Red is an ACCENT, never body copy. Neon red on black fails contrast badly at
+   body sizes. Body text is near-white on dark / near-black on light; the accent
+   ramp carries focus rings, active states, gradients and emphasis.
+
+   Measured contrast (WCAG 2.1, sRGB):
+     dark   text/bg          #f2f2f7 on #0b0b0f   17.6:1
+            text/surface     #f2f2f7 on #141419   16.5:1
+            muted/surface    #b2b2c0 on #141419    8.8:1
+            accent/bg        #ff3b52 on #0b0b0f    5.6:1
+            ink/accent       #0b0b0f on #ff3b52    5.6:1
+     light  text/bg          #16161c on #ffffff   18.0:1
+            text/surface     #16161c on #f4f4f7   16.4:1
+            muted/surface    #55555f on #f4f4f7    6.7:1
+            accent/bg        #c1102b on #ffffff    6.2:1
+            white/accent     #ffffff on #c1102b    6.2:1
+   =========================================================================== */
+
 :root {
-  --bg: #12101a;
-  --panel: #1c1927;
-  --panel-2: #241f33;
-  --text: #f1edf9;
-  --muted: #a89dc2;
-  --accent: #d9a5ff;
-  --accent-2: #7fd9c4;
-  --border: #332c47;
+  color-scheme: dark;
+
+  /* ---- surface ramp: background → raised → overlay, plus its borders ---- */
+  --bg: #0b0b0f;
+  --bg-tint: #14090c;          /* the warm cast under the page gradient */
+  --surface: #141419;
+  --surface-2: #1c1c23;
+  --surface-3: #24242d;
+  --overlay: #17171d;
+  --border: #2b2b35;
+  --border-strong: #3d3d4a;
+
+  /* ---- text ---- */
+  --text: #f2f2f7;
+  --muted: #b2b2c0;
+  --ink: #0b0b0f;              /* text ON an accent fill */
+
+  /* ---- accent ramp: deep → core neon → hot highlight ---- */
+  --accent-deep: #8c0a1e;
+  --accent: #ff3b52;
+  --accent-hot: #ff8a95;
+  --accent-text: #ff8a95;      /* the accent when it must carry small text */
+  --accent-soft: rgba(255, 59, 82, 0.14);
+  --accent-line: rgba(255, 59, 82, 0.34);
+
+  /* ---- glow & shadow. Light mode zeroes the glow and leans on shadow. ---- */
+  --glow: 0 0 18px rgba(255, 59, 82, 0.38);
+  --glow-soft: 0 0 10px rgba(255, 59, 82, 0.22);
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.4);
+
+  /* ---- semantic ---- */
+  --ok: #3ddc97;
+  --ok-line: rgba(61, 220, 151, 0.45);
+  --warn: #ffb454;
+  --warn-line: rgba(255, 180, 84, 0.45);
+  --error: #ff8a95;
+  --error-line: rgba(255, 59, 82, 0.5);
+  --error-bg: rgba(255, 59, 82, 0.1);
+
+  /* ---- gradients (the "dynamic" elements) ---- */
+  --grad-accent: linear-gradient(100deg, var(--accent-deep), var(--accent) 45%, var(--accent-hot) 70%, var(--accent) 100%);
+  --grad-sweep: linear-gradient(
+    100deg,
+    transparent 0%,
+    var(--accent-soft) 35%,
+    var(--accent-line) 50%,
+    var(--accent-soft) 65%,
+    transparent 100%
+  );
+
+  /* ---- geometry ---- */
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-pill: 999px;
+  --speed: 180ms;
+
+  /* Legacy aliases. Nothing new should use these; they exist so a rule that
+     escaped the rewrite still resolves to a themed colour. */
+  --panel: var(--surface);
+  --panel-2: var(--surface-2);
+  --accent-2: var(--accent-hot);
 }
+
+/* Light: same names, different values. No component rules here, by design. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #ffffff;
+    --bg-tint: #fff5f6;
+    --surface: #f4f4f7;
+    --surface-2: #e9e9ef;
+    --surface-3: #dedee6;
+    --overlay: #ffffff;
+    --border: #d9d9e2;
+    --border-strong: #b9b9c6;
+
+    --text: #16161c;
+    --muted: #55555f;
+    --ink: #ffffff;
+
+    --accent-deep: #7d0a1c;
+    --accent: #c1102b;
+    --accent-hot: #e01b38;
+    --accent-text: #a70d24;
+    --accent-soft: rgba(193, 16, 43, 0.09);
+    --accent-line: rgba(193, 16, 43, 0.3);
+
+    /* A neon glow on white just looks like a smudge — trade it for shadow. */
+    --glow: 0 2px 10px rgba(193, 16, 43, 0.28);
+    --glow-soft: 0 1px 4px rgba(193, 16, 43, 0.18);
+    --shadow: 0 10px 30px rgba(20, 20, 30, 0.16);
+    --shadow-sm: 0 1px 4px rgba(20, 20, 30, 0.12);
+
+    --ok: #0f7a4a;
+    --ok-line: rgba(15, 122, 74, 0.45);
+    --warn: #8a5300;
+    --warn-line: rgba(138, 83, 0, 0.45);
+    --error: #a70d24;
+    --error-line: rgba(167, 13, 36, 0.45);
+    --error-bg: rgba(193, 16, 43, 0.07);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --bg-tint: #fff5f6;
+  --surface: #f4f4f7;
+  --surface-2: #e9e9ef;
+  --surface-3: #dedee6;
+  --overlay: #ffffff;
+  --border: #d9d9e2;
+  --border-strong: #b9b9c6;
+
+  --text: #16161c;
+  --muted: #55555f;
+  --ink: #ffffff;
+
+  --accent-deep: #7d0a1c;
+  --accent: #c1102b;
+  --accent-hot: #e01b38;
+  --accent-text: #a70d24;
+  --accent-soft: rgba(193, 16, 43, 0.09);
+  --accent-line: rgba(193, 16, 43, 0.3);
+
+  --glow: 0 2px 10px rgba(193, 16, 43, 0.28);
+  --glow-soft: 0 1px 4px rgba(193, 16, 43, 0.18);
+  --shadow: 0 10px 30px rgba(20, 20, 30, 0.16);
+  --shadow-sm: 0 1px 4px rgba(20, 20, 30, 0.12);
+
+  --ok: #0f7a4a;
+  --ok-line: rgba(15, 122, 74, 0.45);
+  --warn: #8a5300;
+  --warn-line: rgba(138, 83, 0, 0.45);
+  --error: #a70d24;
+  --error-line: rgba(167, 13, 36, 0.45);
+  --error-bg: rgba(193, 16, 43, 0.07);
+}
+
+/* ===========================================================================
+   base
+   =========================================================================== */
 
 * { box-sizing: border-box; }
 
+/* app.js toggles `.hidden` on flex/grid containers (setMode is the single
+   writer). Without this the UA's `display: none` loses to our display rules and
+   controls that should be hidden stay on screen. */
+[hidden] { display: none !important; }
+
+html { height: 100%; }
+
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background: radial-gradient(circle at top, #201a2c, var(--bg));
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(120% 70% at 50% -10%, var(--bg-tint), transparent 60%),
+    radial-gradient(80% 50% at 100% 0%, var(--accent-soft), transparent 55%);
+  background-attachment: fixed;
   color: var(--text);
-  height: 100vh;
+  /* dvh so the composer is not hidden under a mobile browser's URL bar. */
+  height: 100dvh;
+  overflow: hidden;
+  -webkit-text-size-adjust: 100%;
 }
 
 .app {
-  max-width: 720px;
+  max-width: 840px;
   margin: 0 auto;
-  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   padding: 16px;
+  min-height: 0;
 }
 
-.app-header {
-  padding: 8px 4px 16px;
+::selection { background: var(--accent-line); color: var(--text); }
+
+/* One focus treatment for the whole app. */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
-.brand { font-size: 1.4rem; font-weight: 700; }
-.subtitle { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+
+/* ===========================================================================
+   header
+   =========================================================================== */
+
+.app-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 4px 2px 14px;
+}
+.app-header-text { min-width: 0; flex: 1; }
+
+.brand {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.subtitle {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-top: 3px;
+}
+
+.icon-button {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color var(--speed), color var(--speed), box-shadow var(--speed);
+}
+.icon-button:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  box-shadow: var(--glow-soft);
+}
+
+/* ===========================================================================
+   thread
+   =========================================================================== */
 
 .thread {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 8px 2px 16px;
+  scrollbar-color: var(--border-strong) transparent;
+}
+/* The thread is a flex column, so its children are flex ITEMS and default to
+   flex-shrink: 1. Any child that establishes its own scroll container (the
+   scoring matrix, which has to scroll horizontally) then has an automatic
+   min-height of 0 and collapses to its borders — the matrix rendered as a 2px
+   sliver. Thread entries are content, never flexible. */
+.thread > * { flex: 0 0 auto; }
+
+/* Empty state: the thread is only ever briefly empty (the boot message lands
+   fast), but an empty column with nothing in it reads as broken. */
+.thread:empty::before {
+  content: "The council is waking up…";
+  margin: auto;
+  color: var(--muted);
+  font-size: 0.85rem;
+  opacity: 0.7;
 }
 
 .msg {
   max-width: 85%;
   padding: 10px 14px;
-  border-radius: 14px;
-  line-height: 1.4;
+  border-radius: var(--radius);
+  line-height: 1.5;
   font-size: 0.95rem;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;   /* a pasted URL used to blow the bubble open */
+  animation: msg-in 220ms ease-out both;
 }
+@keyframes msg-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
 .msg.user {
   align-self: flex-end;
-  background: var(--accent);
-  color: #241733;
+  background: var(--grad-accent);
+  color: var(--ink);
   border-bottom-right-radius: 4px;
+  box-shadow: var(--glow-soft);
 }
 .msg.bot {
   align-self: flex-start;
-  background: var(--panel);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-bottom-left-radius: 4px;
+  box-shadow: var(--shadow-sm);
 }
+
+/* ---- the live "thinking" line ------------------------------------------ */
 
 .splash {
   align-self: flex-start;
+  max-width: 100%;
   color: var(--muted);
   font-size: 0.85rem;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 4px;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-line);
+  background: var(--surface);
+  position: relative;
+  overflow: hidden;
 }
+/* The sweep: a soft accent band travelling under the text while the council
+   is out. This is the main "28 agents are thinking" signal. */
+.splash::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--grad-sweep);
+  background-size: 220% 100%;
+  animation: sweep 2.4s linear infinite;
+  pointer-events: none;
+}
+.splash > * { position: relative; }
+/* A failed run reuses the splash as its error line: app.js hides the spinner
+   with an inline style and leaves the row on screen. Without this the sweep
+   kept animating forever under a dead error message, which reads as "still
+   working". The inline style is only ever set on that path. */
+.splash:has(.spinner[style])::before { display: none; }
+.splash:has(.spinner[style]) { border-color: var(--error-line); color: var(--error); }
+@keyframes sweep {
+  from { background-position: 200% 0; }
+  to { background-position: -60% 0; }
+}
+
 .splash .spinner {
-  width: 10px; height: 10px; border-radius: 50%;
-  background: var(--accent-2);
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: var(--glow);
   animation: pulse 1s infinite ease-in-out;
 }
 @keyframes pulse {
-  0%, 100% { opacity: .3; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1.2); }
+  0%, 100% { opacity: .35; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.25); }
 }
+
+/* ---- per-agent chips ---------------------------------------------------- */
 
 .agent-log {
   align-self: flex-start;
@@ -92,138 +393,368 @@ body {
 }
 .agent-chip {
   font-size: 0.72rem;
-  padding: 3px 8px;
-  border-radius: 999px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   color: var(--muted);
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+  /* Each chip lands one at a time as its agent reports in. */
+  animation: chip-in 320ms cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
 }
-.agent-chip.ok { color: var(--accent-2); border-color: var(--accent-2); }
-.agent-chip.fail { color: #e28080; border-color: #5a3535; opacity: 0.7; }
+@keyframes chip-in {
+  from { opacity: 0; transform: scale(0.7); }
+  to { opacity: 1; transform: none; }
+}
+.agent-chip.ok {
+  color: var(--ok);
+  border-color: var(--ok-line);
+}
+.agent-chip.fail {
+  color: var(--error);
+  border-color: var(--error-line);
+  opacity: 0.75;
+}
+
+/* ---- notes / provenance / vision asides -------------------------------- */
+
+.thread-note {
+  align-self: flex-start;
+  max-width: 85%;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  padding: 4px 10px;
+  border-left: 2px solid var(--accent-line);
+}
+
+.vision-note {
+  align-self: flex-start;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--muted);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 11px;
+  max-width: 100%;
+}
+
+/* ===========================================================================
+   scoring matrix / screening / provenance — all `.ranking` <details>
+   =========================================================================== */
 
 .ranking {
   align-self: flex-start;
   width: 100%;
   border: 1px solid var(--border);
-  border-radius: 12px;
-  overflow: hidden;
+  border-radius: var(--radius);
+  background: var(--surface);
   margin-top: 4px;
+  /* The matrix is wide. Scroll it HERE rather than letting it push the page
+     sideways — nothing wraps this table, it is appended straight to <details>
+     by app.js, so the details element has to be the scroll container. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  box-shadow: var(--shadow-sm);
 }
 .ranking summary {
   cursor: pointer;
-  padding: 8px 12px;
-  background: var(--panel-2);
+  padding: 9px 12px;
+  background: var(--surface-2);
   font-size: 0.85rem;
   color: var(--muted);
+  border-radius: var(--radius) var(--radius) 0 0;
+  position: sticky;
+  left: 0;
+  transition: color var(--speed);
 }
+.ranking summary:hover { color: var(--text); }
+.ranking[open] summary { border-bottom: 1px solid var(--border); }
+
 .ranking table {
   width: 100%;
+  min-width: 420px;
   border-collapse: collapse;
   font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
 }
 .ranking th, .ranking td {
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-top: 1px solid var(--border);
   text-align: left;
+  white-space: nowrap;
 }
-.ranking tr.winner { color: var(--accent-2); }
+.ranking th {
+  color: var(--muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.68rem;
+}
+.ranking tbody tr { position: relative; }
+/* Score bar: each row's Total cell gets an accent gradient underlay so the
+   ranking reads at a glance instead of as a wall of numbers. */
+.ranking tbody td:last-child {
+  background:
+    linear-gradient(90deg, var(--accent-soft), transparent);
+  font-weight: 600;
+}
+.ranking tr.winner {
+  color: var(--accent-text);
+}
+.ranking tr.winner td:last-child {
+  background: var(--grad-accent);
+  color: var(--ink);
+}
+.ranking tbody tr:hover { background: var(--surface-2); }
 
+/* Provenance / workspace file list. */
+.provenance ul {
+  margin: 0.4rem 0 0.6rem;
+  padding-left: 1.5rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+/* ===========================================================================
+   modes
+   =========================================================================== */
 
 .modes {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 4px 0 8px;
 }
 .mode {
-  padding: 5px 12px;
-  border-radius: 999px;
+  padding: 6px 13px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border);
-  background: var(--panel);
+  background: var(--surface);
   color: var(--muted);
   font-size: 0.78rem;
   cursor: pointer;
+  transition: color var(--speed), border-color var(--speed), box-shadow var(--speed), background var(--speed);
 }
+.mode:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
 .mode.active {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: var(--panel-2);
+  color: var(--ink);
+  border-color: transparent;
+  background: var(--grad-accent);
+  background-size: 200% 100%;
+  font-weight: 600;
+  box-shadow: var(--glow-soft);
+  animation: drift 9s ease-in-out infinite alternate;
 }
-.mode:disabled { opacity: 0.5; cursor: default; }
+@keyframes drift {
+  from { background-position: 0% 0; }
+  to { background-position: 100% 0; }
+}
+.mode:disabled { opacity: 0.45; cursor: default; }
 
-.image-card {
-  align-self: flex-start;
-  max-width: 85%;
-  padding: 8px;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--panel);
+/* ===========================================================================
+   composer
+   =========================================================================== */
+
+.composer {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding-top: 4px;
 }
-.image-card img {
-  display: block;
-  max-width: 100%;
-  border-radius: 8px;
-  background: var(--panel-2);
-}
-.image-card .meta {
+.composer-row {
   display: flex;
+  gap: 8px;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 0.72rem;
-  color: var(--muted);
 }
-.image-card .dl {
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: var(--accent-2);
-  color: #14332c;
-  font-weight: 600;
-  text-decoration: none;
-  font-size: 0.75rem;
-  white-space: nowrap;
+.composer-row:last-child { align-items: stretch; }
+
+/* The control row accreted one affordance per feature branch and overflowed.
+   It is now an explicit wrapping row: every control keeps its own size, the
+   two honesty notes are pushed to the end of the row and are allowed to take a
+   whole line of their own rather than fighting each other for `margin-left:
+   auto`. */
+.composer-row.code-controls {
+  flex-wrap: wrap;
+  row-gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
 }
 
-/* ── image attachments ─────────────────────────────────────────────────── */
+.mode-toggle,
+.web-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: color var(--speed), border-color var(--speed), box-shadow var(--speed);
+}
+.mode-toggle:has(input:checked),
+.web-toggle:has(input:checked) {
+  color: var(--accent-text);
+  border-color: var(--accent);
+  box-shadow: var(--glow-soft);
+}
+.mode-toggle:has(input:disabled) { opacity: 0.7; cursor: default; }
+/* .composer input is flex:1 — the checkboxes must opt out of that. */
+.mode-toggle input,
+.web-toggle input {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+/* The two "we never run/compile it" honesty notes. Both used to claim
+   `margin-left: auto`, so with both visible they collided and the row wrapped
+   into a ragged mess. They now sit at the end of the row on their own line. */
+.mode-note {
+  flex: 1 1 13rem;   /* share the trailing line when both are shown */
+  order: 99;         /* …and always sit after the controls, never between them */
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--muted);
+  opacity: 0.8;
+  letter-spacing: 0.02em;
+}
+
+#code-language,
+#notes-format,
+#notes-subject {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+#code-language:disabled,
+#notes-format:disabled,
+#notes-subject:disabled { opacity: 0.45; cursor: default; }
+#notes-subject { max-width: 15rem; }
+
+.composer .attach-btn,
+.composer .attach-button {
+  flex: 0 0 auto;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 1.05rem;
+  cursor: pointer;
+  transition: border-color var(--speed), box-shadow var(--speed);
+}
+.composer .attach-btn:hover:not(:disabled),
+.composer .attach-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  box-shadow: var(--glow-soft);
+}
+.composer .attach-btn:disabled,
+.composer .attach-button:disabled { opacity: 0.45; cursor: default; }
+
+.composer #input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.95rem;
+  transition: border-color var(--speed), box-shadow var(--speed);
+}
+.composer #input::placeholder { color: var(--muted); opacity: 0.8; }
+.composer #input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--glow-soft);
+}
+.composer #input:disabled { opacity: 0.6; cursor: default; }
+
+.composer button[type="submit"] {
+  flex: 0 0 auto;
+  padding: 0 22px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: var(--grad-accent);
+  background-size: 200% 100%;
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 0.9rem;
+  cursor: pointer;
+  box-shadow: var(--glow-soft);
+  transition: box-shadow var(--speed), background-position var(--speed);
+}
+.composer button[type="submit"]:hover:not(:disabled) {
+  background-position: 100% 0;
+  box-shadow: var(--glow);
+}
+.composer button[type="submit"]:disabled { opacity: 0.45; cursor: default; box-shadow: none; }
+
+.composer-hint {
+  color: var(--muted);
+  font-size: 0.72rem;
+  padding: 6px 4px 0;
+  text-align: center;
+  opacity: 0.8;
+}
+
+/* ===========================================================================
+   attachments — images (feat/vision) and documents (feat/files)
+   =========================================================================== */
 
 .attachments {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 8px 2px 4px;
+  padding: 8px 2px 0;
 }
+
 .thumb {
   position: relative;
   width: 64px;
   height: 64px;
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
   border: 1px solid var(--border);
-  background: var(--panel);
+  background: var(--surface);
 }
-.thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .thumb .remove {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: 3px;
+  right: 3px;
   width: 18px;
   height: 18px;
   line-height: 16px;
   text-align: center;
   border-radius: 50%;
   border: none;
-  background: rgba(18, 16, 26, 0.85);
+  background: var(--overlay);
   color: var(--text);
   font-size: 0.7rem;
   cursor: pointer;
   padding: 0;
+  box-shadow: var(--shadow-sm);
 }
+.thumb .remove:hover { background: var(--accent); color: var(--ink); }
 .thumb.pending {
   display: flex;
   align-items: center;
@@ -232,214 +763,16 @@ body {
   font-size: 0.65rem;
 }
 
-.attach-error {
-  color: #e8a0a0;
-  background: rgba(90, 53, 53, 0.35);
-  border: 1px solid #5a3535;
-  border-radius: 10px;
-  font-size: 0.8rem;
-  padding: 8px 10px;
-  margin: 4px 2px 0;
-}
-
-/* Thumbnails echoed inside a sent user message. */
-.msg-images {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-.msg-images img {
-  width: 96px;
-  height: 96px;
-  object-fit: cover;
-  border-radius: 8px;
-  display: block;
-}
-
-.vision-note {
-  align-self: flex-start;
-  font-size: 0.75rem;
-  color: var(--muted);
-  border: 1px dashed var(--border);
-  border-radius: 10px;
-  padding: 6px 10px;
-  max-width: 100%;
-}
-/* Sources the council was given, listed under the answer that cites them as
-   [Source 1]… — same order, same numbers. */
-.sources {
-  align-self: flex-start;
-  max-width: 85%;
-  font-size: 0.78rem;
-  color: var(--muted);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 4px 0;
-}
-.sources .sources-head { text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.68rem; opacity: 0.8; }
-.sources a { color: var(--accent-2); text-decoration: none; }
-.sources a:hover { text-decoration: underline; }
-.sources .src-num { color: var(--muted); }
-.sources .src-note { opacity: 0.7; font-style: italic; }
-
-.web-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 0.85rem;
-  cursor: pointer;
-  user-select: none;
-  white-space: nowrap;
-}
-.web-toggle:has(input:checked) { color: var(--accent-2); border-color: var(--accent-2); }
-/* .composer input is flex:1 — the checkbox must opt out of that. */
-.web-toggle input { flex: 0 0 auto; width: auto; padding: 0; margin: 0; cursor: pointer; }
-.web-toggle[hidden] { display: none; }
-
-.composer {
-  display: flex;
-  gap: 8px;
-  padding-top: 4px;
-}
-.composer .attach-btn {
-  padding: 0 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 1.05rem;
-  cursor: pointer;
-}
-.composer .attach-btn:disabled { opacity: 0.5; cursor: default; }
-.composer input {
-  flex: 1;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 0.95rem;
-}
-.composer button {
-  padding: 0 20px;
-  border-radius: 12px;
-  border: none;
-  background: var(--accent);
-  color: #241733;
-  font-weight: 600;
-  cursor: pointer;
-}
-.composer button:disabled { opacity: 0.5; cursor: default; }
-.composer input:disabled { opacity: 0.6; cursor: default; }
-
-/* ---- code mode ---------------------------------------------------------- */
-
-.composer { flex-direction: column; }
-.composer-row { display: flex; gap: 8px; align-items: center; }
-.composer-row:last-child { align-items: stretch; }
-
-.mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.85rem;
-  cursor: pointer;
-  user-select: none;
-}
-#code-language {
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 0.85rem;
-}
-#code-language:disabled { opacity: 0.45; }
-.mode-note {
-  margin-left: auto;
-  font-size: 0.75rem;
-  opacity: 0.6;
-  letter-spacing: 0.02em;
-}
-
-.msg.code-result { max-width: 100%; width: 100%; }
-.code-prose { white-space: pre-wrap; margin-bottom: 10px; }
-.code-note { opacity: 0.7; font-style: italic; }
-
-.code-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-.code-count { font-size: 0.8rem; opacity: 0.7; }
-
-.code-block {
-  margin: 0 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow: hidden;
-  background: #1f1c26;
-}
-.code-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  background: rgba(255, 255, 255, 0.04);
-  border-bottom: 1px solid var(--border);
-  font-size: 0.8rem;
-}
-.code-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.code-lang { opacity: 0.6; }
-.code-warn { color: #ffb454; }
-.code-actions { margin-left: auto; display: flex; gap: 6px; }
-
-.code-btn {
-  padding: 4px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text);
-  font-size: 0.75rem;
-  cursor: pointer;
-}
-.code-btn:hover { background: rgba(255, 255, 255, 0.08); }
-
-.code-block pre {
-  margin: 0;
-  padding: 12px;
-  overflow-x: auto;
-  font-size: 0.82rem;
-  line-height: 1.45;
-  background: transparent;
-}
-.code-block pre code { background: transparent; }
-/* ---------------------------------------------------- file attachments */
-
-.attachments {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px 2px 0;
-}
-
 .file-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   max-width: 100%;
+  min-width: 0;
   padding: 4px 6px 4px 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border);
-  background: var(--panel-2);
+  background: var(--surface-2);
   font-size: 0.78rem;
 }
 .file-chip.pending { color: var(--muted); font-style: italic; padding-right: 10px; }
@@ -458,210 +791,596 @@ body {
   font-size: 1rem;
   line-height: 1;
   padding: 0 4px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
-.file-chip-remove:hover { color: var(--text); background: var(--border); }
+.file-chip-remove:hover { color: var(--ink); background: var(--accent); }
 
+/* One error treatment for both attachment systems. */
 .attach-error {
   margin: 8px 2px 0;
   padding: 8px 12px;
-  border-radius: 10px;
-  border: 1px solid #5a3535;
-  background: #2a1c1c;
-  color: #f0b3b3;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--error-line);
+  background: var(--error-bg);
+  color: var(--error);
   font-size: 0.82rem;
+  line-height: 1.5;
 }
 
-.attach-button {
-  flex: 0 0 auto;
-  padding: 0 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  font-size: 1.05rem;
-  cursor: pointer;
+/* Thumbnails echoed inside a sent user message. */
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
 }
-.attach-button:hover:not(:disabled) { border-color: var(--accent); }
-.attach-button:disabled { opacity: 0.5; cursor: default; }
-
-.composer-hint {
-  color: var(--muted);
-  font-size: 0.72rem;
-  padding: 6px 4px 0;
-  text-align: center;
-}
-
-.thread-note {
-  align-self: flex-start;
-  max-width: 85%;
-  color: var(--muted);
-  font-size: 0.78rem;
-  padding: 4px 6px;
-  border-left: 2px solid var(--border);
+.msg-images img {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border-radius: 8px;
+  display: block;
 }
 
 .drop-overlay {
   position: fixed;
   inset: 0;
-  z-index: 10;
+  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(18, 16, 26, 0.85);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
   border: 3px dashed var(--accent);
-  color: var(--accent);
-  font-size: 1.2rem;
-  font-weight: 600;
+  color: var(--accent-text);
+  font-size: 1.15rem;
+  font-weight: 700;
   pointer-events: none;
+  text-shadow: var(--glow-soft);
 }
-.drop-overlay[hidden] { display: none; }
 
-/* ------------------------------------------------------ answer rendering */
+/* ===========================================================================
+   image generation result
+   =========================================================================== */
 
+.image-card {
+  align-self: flex-start;
+  max-width: 85%;
+  padding: 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--shadow-sm);
+}
+.image-card img {
+  display: block;
+  max-width: 100%;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.image-card .meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.image-card .dl {
+  padding: 5px 13px;
+  border-radius: var(--radius-pill);
+  background: var(--grad-accent);
+  color: var(--ink);
+  font-weight: 700;
+  text-decoration: none;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+/* ===========================================================================
+   web sources
+   =========================================================================== */
+
+.sources {
+  align-self: flex-start;
+  max-width: 85%;
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-left: 2px solid var(--accent-line);
+  background: var(--surface);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  overflow-wrap: anywhere;
+}
+.sources .sources-head {
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  font-size: 0.66rem;
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.sources a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--accent-line); }
+.sources a:hover { color: var(--accent-text); border-bottom-color: var(--accent); }
+.sources .src-num { color: var(--accent-text); font-variant-numeric: tabular-nums; }
+.sources .src-note { opacity: 0.75; font-style: italic; }
+
+/* ===========================================================================
+   code mode
+   =========================================================================== */
+
+.msg.code-result { max-width: 100%; width: 100%; }
+.code-prose { white-space: pre-wrap; margin-bottom: 10px; line-height: 1.55; }
+.code-note { color: var(--muted); font-style: italic; }
+
+.code-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.code-count { font-size: 0.8rem; color: var(--muted); }
+
+.code-block {
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--surface-3);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+.code-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.code-lang { color: var(--muted); }
+.code-warn { color: var(--warn); }
+.code-actions { margin-left: auto; display: flex; gap: 6px; }
+
+.code-btn {
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: border-color var(--speed), color var(--speed);
+}
+.code-btn:hover { border-color: var(--accent); color: var(--accent-text); }
+
+.code-block pre {
+  margin: 0;
+  padding: 12px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  background: transparent;
+}
+.code-block pre code { background: transparent; }
+
+/* ===========================================================================
+   answer rendering — inline code blocks, KaTeX, downloads
+   =========================================================================== */
+
+/* The bubble is `white-space: pre-wrap`, so the blank lines the model left
+   around a fence or a display equation are ALREADY rendered. Adding a margin
+   on top of them produced ~100px of dead space per block. */
 .msg .code-block {
-  margin: 8px 0;
+  margin: 2px 0;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--bg);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
   border: 1px solid var(--border);
   font-size: 0.82rem;
   overflow-x: auto;
   white-space: pre;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-/* KaTeX display math is a block; keep it from bleeding out of a bubble. */
+/* KaTeX inherits `color`, so it themes itself — the only jobs here are keeping
+   display math inside its bubble and making sure no glow filter reaches it. */
 .msg .math-display {
   display: block;
-  margin: 10px 0;
+  margin: 2px 0;
   overflow-x: auto;
   overflow-y: hidden;
 }
 .msg .math-inline { white-space: normal; }
+.katex, .katex-display { color: inherit; text-shadow: none; filter: none; }
+.katex-display > .katex { max-width: 100%; }
 
-.msg-actions { margin-top: 10px; }
-.tex-download {
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--accent-2);
+.msg-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tex-download,
+.notes-style-link {
+  display: inline-block;
+  padding: 5px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-line);
   background: transparent;
-  color: var(--accent-2);
+  color: var(--accent-text);
   font-size: 0.75rem;
+  text-decoration: none;
   cursor: pointer;
+  transition: background var(--speed), color var(--speed), border-color var(--speed);
 }
-.tex-download:hover { background: var(--accent-2); color: #17231f; }
-/* feat/workspace: workspaces & skills panel */
-.ws-panel {
-  margin: 0 0 0.75rem;
-  border: 1px solid rgba(128, 128, 128, 0.3);
-  border-radius: 8px;
-  font-size: 0.9rem;
+.tex-download:hover,
+.notes-style-link:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink);
 }
-.ws-panel > summary {
-  cursor: pointer;
-  padding: 0.5rem 0.75rem;
-  font-weight: 600;
-  user-select: none;
-}
-.ws-body { padding: 0 0.75rem 0.75rem; display: grid; gap: 0.75rem; }
-.ws-form { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-.ws-form input[type='url'],
-.ws-form input[type='text'] { flex: 1 1 12rem; min-width: 0; padding: 0.4rem 0.6rem; }
-.ws-upload { display: block; font-size: 0.85rem; opacity: 0.85; }
-.ws-status { margin: 0; min-height: 1.2em; font-size: 0.85rem; }
-.ws-status.ok { color: #2e7d32; }
-.ws-status.err { color: #c62828; }
-.ws-status.working { opacity: 0.75; }
-.ws-section h3 { margin: 0 0 0.35rem; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; }
-.ws-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; }
-.ws-list li { display: flex; align-items: center; gap: 0.5rem; }
-.ws-list label { display: flex; align-items: center; gap: 0.35rem; flex: 1; cursor: pointer; }
-.ws-empty { opacity: 0.55; font-style: italic; }
-.ws-del { border: none; background: none; cursor: pointer; opacity: 0.5; font-size: 0.9rem; }
-.ws-del:hover { opacity: 1; }
-.ws-note { margin: 0; font-size: 0.78rem; line-height: 1.45; opacity: 0.65; }
-.provenance ul { margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.85rem; }
 
-/* feat/notes: notes-mode result card */
+/* ===========================================================================
+   notes mode
+   =========================================================================== */
+
+.msg.notes-result { max-width: 100%; width: 100%; }
 .notes-head {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  margin-bottom: 0.5rem;
-  padding-bottom: 0.4rem;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.3);
+  gap: 3px;
+  margin-bottom: 0.6rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--accent-line);
 }
-.notes-meta { font-size: 0.72rem; opacity: 0.75; }
-.notes-style-link {
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--accent-2);
-  color: var(--accent-2);
-  font-size: 0.75rem;
-  text-decoration: none;
-}
-.notes-style-link:hover { background: var(--accent-2); color: #17231f; }
-#notes-subject { max-width: 15rem; }
+.notes-head strong { font-size: 1rem; }
+.notes-meta { font-size: 0.72rem; color: var(--muted); overflow-wrap: anywhere; }
 
-/* ------------------------------------------------ AI-writing screening */
-/* The percentage is never allowed to stand alone: the band, the caveat and
-   the list of phrases that fired are part of the same card by construction. */
+/* ===========================================================================
+   AI-writing screening / rewrite report
+   ===========================================================================
+   The percentage is never allowed to stand alone: the band, the caveat and the
+   list of phrases that fired are part of the same card by construction. */
+
 .screening, .rewrite-report { font-size: 0.85rem; }
 .screen-headline {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 12px 0;
+  padding: 12px 12px 0;
 }
 .screen-pill {
   font-weight: 700;
-  font-size: 1.05rem;
-  color: var(--accent-2);
+  font-size: 1.15rem;
+  padding: 2px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--grad-accent);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--glow-soft);
 }
 .screen-band { color: var(--muted); }
 .screen-review {
-  border: 1px solid #7a5a2a;
-  color: #e0b878;
-  border-radius: 999px;
-  padding: 1px 8px;
+  border: 1px solid var(--warn-line);
+  color: var(--warn);
+  border-radius: var(--radius-pill);
+  padding: 2px 9px;
   font-size: 0.72rem;
 }
 .screen-caveat {
-  margin: 8px 12px;
+  margin: 10px 12px;
   font-size: 0.75rem;
-  line-height: 1.5;
+  line-height: 1.6;
   color: var(--muted);
-  opacity: 0.9;
 }
 .screen-signals {
-  margin: 0 12px 10px;
+  margin: 0 12px 12px;
   padding: 0 0 0 1.1rem;
   display: grid;
-  gap: 6px;
+  gap: 8px;
 }
-.screen-signals li { line-height: 1.4; }
-.screen-none { list-style: none; margin-left: -1.1rem; opacity: 0.6; font-style: italic; }
-.sig-label { color: var(--accent); }
-.sig-stage { color: var(--muted); font-size: 0.72rem; opacity: 0.7; }
+.screen-signals li { line-height: 1.45; }
+.screen-signals::marker, .screen-signals li::marker { color: var(--accent); }
+.screen-none {
+  list-style: none;
+  margin-left: -1.1rem;
+  color: var(--muted);
+  opacity: 0.75;
+  font-style: italic;
+}
+.sig-label { color: var(--accent-text); font-weight: 600; }
+.sig-stage { color: var(--muted); font-size: 0.72rem; opacity: 0.8; }
 .sig-context {
   color: var(--muted);
   font-size: 0.74rem;
-  margin-top: 2px;
-  padding-left: 6px;
-  border-left: 2px solid var(--border);
+  margin-top: 3px;
+  padding-left: 8px;
+  border-left: 2px solid var(--accent-line);
   overflow-wrap: anywhere;
 }
 .screen-panel {
-  margin: 0 12px 10px;
+  margin: 0 12px 12px;
   font-size: 0.74rem;
   color: var(--muted);
   overflow-wrap: anywhere;
+  line-height: 1.6;
 }
 .rewrite-side {
-  margin: 10px 12px 4px;
-  font-weight: 600;
+  margin: 12px 12px 4px;
+  font-weight: 700;
   color: var(--text);
   border-top: 1px solid var(--border);
-  padding-top: 8px;
+  padding-top: 10px;
+}
+
+/* ===========================================================================
+   workspaces & skills
+   =========================================================================== */
+
+.ws-panel {
+  margin: 0 0 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.9rem;
+  flex: 0 0 auto;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+.ws-panel > summary {
+  cursor: pointer;
+  padding: 0.55rem 0.8rem;
+  font-weight: 600;
+  user-select: none;
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  z-index: 1;
+  border-radius: var(--radius-sm);
+}
+.ws-panel[open] > summary { color: var(--text); border-bottom: 1px solid var(--border); border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+.ws-body { padding: 0.75rem 0.8rem; display: grid; gap: 0.85rem; }
+.ws-form { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.ws-form input[type='url'],
+.ws-form input[type='text'] {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+.ws-form input::placeholder { color: var(--muted); opacity: 0.8; }
+.ws-form button {
+  flex: 0 0 auto;
+  padding: 0.45rem 0.9rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-line);
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--speed), color var(--speed);
+}
+.ws-form button:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--ink); }
+.ws-form button:disabled { opacity: 0.45; cursor: default; }
+.ws-upload { display: block; font-size: 0.82rem; color: var(--muted); }
+.ws-upload input[type='file'] { display: block; margin-top: 0.35rem; max-width: 100%; font-size: 0.78rem; color: var(--muted); }
+.ws-status { margin: 0; min-height: 1.2em; font-size: 0.85rem; color: var(--muted); overflow-wrap: anywhere; }
+.ws-status.ok { color: var(--ok); }
+.ws-status.err { color: var(--error); }
+.ws-status.working { color: var(--accent-text); }
+.ws-section h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.ws-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
+.ws-list li { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.ws-list label { display: flex; align-items: center; gap: 0.4rem; flex: 1; min-width: 0; cursor: pointer; overflow-wrap: anywhere; }
+.ws-list input { accent-color: var(--accent); flex: 0 0 auto; }
+.ws-empty { color: var(--muted); opacity: 0.7; font-style: italic; }
+.ws-del {
+  flex: 0 0 auto;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.9rem;
+  border-radius: var(--radius-pill);
+  padding: 2px 6px;
+}
+.ws-del:hover { color: var(--accent-text); }
+.ws-note { margin: 0; font-size: 0.75rem; line-height: 1.55; color: var(--muted); opacity: 0.85; }
+
+/* ===========================================================================
+   settings dialog
+   =========================================================================== */
+
+.settings-dialog {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--overlay);
+  color: var(--text);
+  padding: 0;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  box-shadow: var(--shadow), var(--glow-soft);
+  overflow: auto;
+}
+.settings-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(2px);
+}
+.settings-form { display: grid; gap: 0; }
+.settings-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(90deg, var(--accent-soft), transparent);
+}
+.settings-head h2 { margin: 0; font-size: 1.05rem; flex: 1; }
+
+.settings-section { padding: 16px; display: grid; gap: 10px; }
+.settings-section + .settings-section { border-top: 1px solid var(--border); }
+.settings-legend {
+  margin: 0;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--accent-text);
+  font-weight: 700;
+}
+.settings-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.theme-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  justify-content: center;
+  padding: 9px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--speed), border-color var(--speed), box-shadow var(--speed);
+}
+.theme-option input { accent-color: var(--accent); cursor: pointer; }
+.theme-option:has(input:checked) {
+  color: var(--text);
+  border-color: var(--accent);
+  box-shadow: var(--glow-soft);
+  background: linear-gradient(var(--surface), var(--surface)) padding-box,
+              var(--grad-accent) border-box;
+}
+.settings-note { margin: 0; font-size: 0.75rem; line-height: 1.55; color: var(--muted); }
+
+/* ===========================================================================
+   Prism — retheme the vendored Okaidia tokens onto our own palette, so
+   highlighting follows the app in BOTH modes instead of staying a green-and-
+   pink island. Loaded after prism-theme.css on purpose (see index.html).
+   =========================================================================== */
+
+:root {
+  --tok-comment: #7d7d8f;
+  --tok-punct: #c8c8d4;
+  --tok-tag: #ff6b7a;
+  --tok-num: #c9a3ff;
+  --tok-string: #6fd6a6;
+  --tok-func: #ffcf6b;
+  --tok-keyword: #6fc9ff;
+  --tok-regex: #ff9d5c;
+}
+:root[data-theme="light"] {
+  --tok-comment: #6b6b78;
+  --tok-punct: #3a3a46;
+  --tok-tag: #b3122f;
+  --tok-num: #6b34b8;
+  --tok-string: #1b6b45;
+  --tok-func: #8a5300;
+  --tok-keyword: #0b5f96;
+  --tok-regex: #a1481a;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --tok-comment: #6b6b78;
+    --tok-punct: #3a3a46;
+    --tok-tag: #b3122f;
+    --tok-num: #6b34b8;
+    --tok-string: #1b6b45;
+    --tok-func: #8a5300;
+    --tok-keyword: #0b5f96;
+    --tok-regex: #a1481a;
+  }
+}
+
+code[class*="language-"],
+pre[class*="language-"] {
+  color: var(--text);
+  background: none;
+  text-shadow: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+:not(pre) > code[class*="language-"],
+pre[class*="language-"] { background: transparent; }
+
+.token.cdata, .token.comment, .token.doctype, .token.prolog { color: var(--tok-comment); }
+.token.punctuation { color: var(--tok-punct); }
+.token.constant, .token.deleted, .token.property, .token.symbol, .token.tag { color: var(--tok-tag); }
+.token.boolean, .token.number { color: var(--tok-num); }
+.token.attr-name, .token.builtin, .token.char, .token.inserted, .token.selector, .token.string { color: var(--tok-string); }
+.language-css .token.string, .style .token.string, .token.entity, .token.operator, .token.url, .token.variable { color: var(--text); }
+.token.atrule, .token.attr-value, .token.class-name, .token.function { color: var(--tok-func); }
+.token.keyword { color: var(--tok-keyword); }
+.token.important, .token.regex { color: var(--tok-regex); }
+
+/* ===========================================================================
+   responsive
+   =========================================================================== */
+
+@media (max-width: 640px) {
+  .app { padding: 10px; }
+  .brand { font-size: 1.1rem; }
+  .subtitle { font-size: 0.78rem; }
+  .msg { max-width: 92%; font-size: 0.9rem; }
+  .image-card, .sources, .thread-note { max-width: 100%; }
+
+  /* On a phone the control row stacks: each toggle takes a full line rather
+     than wrapping into orphaned half-rows. */
+  .composer-row.code-controls { padding: 8px; gap: 6px; }
+  .mode-toggle, .web-toggle { flex: 1 1 auto; justify-content: flex-start; }
+  #code-language, #notes-format { flex: 1 1 100%; }
+  #notes-subject { flex: 1 1 100%; max-width: none; }
+  .mode-note { flex-basis: 100%; }
+
+  .composer button[type="submit"] { padding: 0 14px; }
+  .composer .attach-btn, .composer .attach-button { padding: 0 11px; }
+
+  .ranking table { font-size: 0.72rem; min-width: 380px; }
+  .ranking th, .ranking td { padding: 6px 8px; }
+
+  .ws-panel { max-height: 45vh; }
+  .ws-form input[type='url'], .ws-form input[type='text'] { flex: 1 1 100%; }
+  .ws-form button { flex: 1 1 100%; }
+
+  .settings-dialog { width: calc(100vw - 20px); }
+  .theme-option { flex: 1 1 100%; justify-content: flex-start; }
+}
+
+/* ===========================================================================
+   reduced motion — every animation on this page is state signalling, so it
+   degrades to a static version rather than being replaced with something else.
+   Gradients stay; sweeps, pulses and entrances stop.
+   =========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .splash::before { display: none; }
+  .splash .spinner { opacity: 1; transform: none; }
+  .mode.active { background-position: 0 0; }
 }
