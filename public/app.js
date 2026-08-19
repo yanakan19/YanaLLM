@@ -11,6 +11,10 @@ const codeRow = document.querySelector('.code-controls');
 const notesModeToggle = document.getElementById('notes-mode');
 const notesFormatSelect = document.getElementById('notes-format');
 const notesSubjectInput = document.getElementById('notes-subject');
+// The two "we never run/compile it" honesty notes. setMode hides them with the
+// sub-mode they belong to, so rewrite mode does not claim to write code.
+const codeNote = document.getElementById('code-note');
+const notesNote = document.getElementById('notes-note');
 
 // MERGE NOTE: two independent attachment systems share this composer and both
 // arrived using the ids `attach` / `file-input` / `attachments`. They are NOT
@@ -31,6 +35,8 @@ const docError = document.getElementById('file-attach-error');
 const dropOverlay = document.getElementById('drop-overlay');
 const webToggle = document.getElementById('web-toggle');
 const webCheckbox = document.getElementById('web');
+const screenToggle = document.getElementById('screen-toggle');
+const screenCheckbox = document.getElementById('screen');
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -38,43 +44,177 @@ const webCheckbox = document.getElementById('web');
 // server-side, so the same guard matters more there, not less.
 let busy = false;
 let mode = 'chat';
-const PLACEHOLDERS = { chat: 'Ask something…', image: 'Describe an image… (or type /image … in either mode)' };
-let maxChars = { chat: 4000, image: 1000 };
+const PLACEHOLDERS = {
+  chat: 'Ask something…',
+  image: 'Describe an image… (or type /image … in either mode)',
+  rewrite: 'Paste the prose to rewrite — or attach a file and add an instruction…',
+  // Sub-mode overrides, applied on top of `chat`.
+  code: 'Describe the code you need…',
+  notes: 'What notes do you need? Attach the source material first…',
+};
+let maxChars = { chat: 4000, image: 1000, rewrite: 4000 };
 
+// ---------------------------------------------------------------------------
+// THE MODE MATRIX
+// ---------------------------------------------------------------------------
+//
+// MERGE NOTE: this composer accreted one mode and one toggle per feature
+// branch — Council/Image (feat/imagegen), the code checkbox (feat/code), image
+// attach (feat/vision), document attach (feat/files), the web toggle
+// (feat/web), notes (feat/notes), and rewrite + screening (feat/aidetect).
+// Merging feat/notes and feat/aidetect together made the pile of conditionals
+// in setMode genuinely hard to read, so the matrix is now DATA and setMode is
+// the loop that applies it. Adding the next mode should mean adding a row
+// here, not another `if` below.
+//
+// Two levels, deliberately:
+//
+//   * A UI MODE is one of the buttons at the top: chat | image | rewrite.
+//   * Inside `chat` only, two SUB-MODES ride on checkboxes: code and notes.
+//     They are mutually exclusive because the wire carries exactly ONE `mode`
+//     per request — ticking either unticks the other.
+//
+// So the wire `mode` is: image (a different endpoint entirely), rewrite,
+// code, notes, or plain chat. Screening (`screen: true`) is ORTHOGONAL to all
+// of that: it is a flag, not a mode, and notes + screen is a legitimate run.
+//
+// Fields:
+//   council      — runs a council fan-out (vs. the image generator).
+//   controlsRow  — show the toggle row under the composer at all.
+//   code / notes — offer that sub-mode checkbox (and its selects).
+//   screen       — 'user'   the checkbox is the user's to tick
+//                  'forced' the server screens regardless, so it is shown
+//                           ticked and disabled rather than looking ignored
+//                  'off'    not applicable in this mode
+//   web          — offer the web-access toggle.
+//   imageAttach  — offer the "attach an image for the models to look at"
+//                  button. The image GENERATOR takes a prompt, not a picture,
+//                  and rewrite rewrites prose, so it is chat-only.
+//   docAttach    — offer the document-upload button. In rewrite mode the
+//                  attached document IS the thing being rewritten.
+//
+// docAttach is `true` everywhere because that is what the code did before this
+// refactor, not because image mode has a use for an uploaded .docx. Left
+// as-is deliberately: changing it is a UX decision, not a merge decision.
+const MODE_CONFIG = {
+  chat: {
+    council: true,
+    controlsRow: true,
+    code: true,
+    notes: true,
+    screen: 'user',
+    web: true,
+    imageAttach: true,
+    docAttach: true,
+  },
+  image: {
+    council: false,
+    controlsRow: false,
+    code: false,
+    notes: false,
+    screen: 'off',
+    web: false,
+    imageAttach: false,
+    docAttach: true,
+  },
+  rewrite: {
+    council: true,
+    controlsRow: true,
+    code: false,
+    notes: false,
+    screen: 'forced',
+    web: false,
+    imageAttach: false,
+    docAttach: true,
+  },
+};
+
+/** The modes that run a council fan-out (as opposed to the image generator). */
+const COUNCIL_MODES = new Set(Object.keys(MODE_CONFIG).filter((m) => MODE_CONFIG[m].council));
+
+function configFor(next) {
+  return MODE_CONFIG[next] ?? MODE_CONFIG.chat;
+}
+
+/**
+ * Which sub-mode is actually active, given the UI mode and the checkboxes.
+ * The single source of truth for both setMode (affordances) and the request
+ * builder (the wire `mode`), so the two can never disagree.
+ */
+function activeSubMode(next = mode) {
+  const cfg = configFor(next);
+  if (cfg.code && codeModeToggle?.checked) return 'code';
+  if (cfg.notes && notesModeToggle?.checked) return 'notes';
+  return null;
+}
+
+const show = (el, visible) => { if (el) el.hidden = !visible; };
+const enable = (el, on) => { if (el) el.disabled = !on; };
+
+/**
+ * The SINGLE writer for placeholder, maxLength and every mode affordance.
+ * Nothing else in this file may set `.hidden` or `.disabled` on these
+ * controls — if it did, two features would clobber each other exactly the way
+ * they used to. Anything that changes what is available (the /api/config
+ * fetch discovering that screening or web access exists) records the fact and
+ * calls setMode(mode) to re-apply.
+ */
 function setMode(next) {
   mode = next;
+  const cfg = configFor(next);
+
   for (const b of modeButtons) {
     const on = b.dataset.mode === next;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', String(on));
   }
-  // MERGE NOTE: two independent mode systems land on the same input — the
-  // Council/Image switch (feat/imagegen) and the Code-mode checkbox
-  // (feat/code). setMode is the single writer for placeholder/maxLength so
-  // they cannot clobber each other; code mode only exists inside Council mode,
-  // so its row is hidden (and its flag ignored) while Image mode is selected.
-  // Notes mode is the third mode sharing this composer (feat/notes). It is
-  // mutually exclusive with code mode — the server takes ONE `mode` per
-  // request — so ticking either one unticks the other, and setMode stays the
-  // single writer for placeholder/maxLength/affordances.
-  const codeOn = next === 'chat' && codeModeToggle?.checked;
-  const notesOn = next === 'chat' && !codeOn && notesModeToggle?.checked;
-  if (notesModeToggle && codeOn) notesModeToggle.checked = false;
-  input.placeholder = codeOn
-    ? 'Describe the code you need…'
-    : notesOn
-      ? 'What notes do you need? Attach the source material first…'
-      : PLACEHOLDERS[next];
-  input.maxLength = maxChars[next];
-  if (codeRow) codeRow.hidden = next !== 'chat';
-  // Attaching an image to look at only makes sense for the council; the image
-  // generator takes a prompt.
-  if (attachButton) attachButton.hidden = next !== 'chat';
-  if (attachmentBar && next !== 'chat') attachmentBar.hidden = true;
-  if (webToggle && webToggle.dataset.enabled === '1') webToggle.hidden = next !== 'chat';
-  if (codeLanguageSelect) codeLanguageSelect.disabled = !codeOn;
-  if (notesFormatSelect) notesFormatSelect.disabled = !notesOn;
-  if (notesSubjectInput) notesSubjectInput.disabled = !notesOn;
+
+  // Enforce the sub-mode exclusion BEFORE reading it back, so the checkboxes
+  // on screen match what would be sent.
+  if (!cfg.code && codeModeToggle) codeModeToggle.checked = false;
+  if (!cfg.notes && notesModeToggle) notesModeToggle.checked = false;
+  if (codeModeToggle?.checked && notesModeToggle) notesModeToggle.checked = false;
+  const sub = activeSubMode(next);
+
+  input.placeholder = PLACEHOLDERS[sub] ?? PLACEHOLDERS[next] ?? PLACEHOLDERS.chat;
+  input.maxLength = maxChars[next] ?? maxChars.chat;
+
+  show(codeRow, cfg.controlsRow);
+
+  // Code sub-mode: the checkbox, and the language picker it gates.
+  show(codeModeToggle?.parentElement, cfg.code);
+  show(codeLanguageSelect, cfg.code);
+  show(codeNote, cfg.code);
+  enable(codeLanguageSelect, sub === 'code');
+
+  // Notes sub-mode: the checkbox, and the format/subject it gates.
+  show(notesModeToggle?.parentElement, cfg.notes);
+  show(notesFormatSelect, cfg.notes);
+  show(notesSubjectInput, cfg.notes);
+  show(notesNote, cfg.notes);
+  enable(notesFormatSelect, sub === 'notes');
+  enable(notesSubjectInput, sub === 'notes');
+
+  // Screening. `dataset.enabled` is set only once /api/config confirms the
+  // server has the feature, so an old server never shows a dead toggle.
+  if (screenToggle && screenToggle.dataset.enabled === '1') {
+    show(screenToggle, cfg.screen !== 'off');
+    const forced = cfg.screen === 'forced';
+    if (screenCheckbox) {
+      screenCheckbox.disabled = forced;
+      if (forced) screenCheckbox.checked = true;
+    }
+  } else {
+    show(screenToggle, false);
+  }
+
+  // Web access — same `dataset.enabled` handshake.
+  show(webToggle, cfg.web && webToggle?.dataset.enabled === '1');
+
+  // Attachments.
+  show(attachButton, cfg.imageAttach);
+  if (attachmentBar && !cfg.imageAttach) attachmentBar.hidden = true;
+  show(docAttachButton, cfg.docAttach);
 }
 
 // The language picker is meaningless outside code mode, and the server rejects
@@ -420,6 +560,171 @@ function addProvenance(meta) {
 
 function escapeAttr(s) {
   return String(s).replace(/"/g, '&quot;');
+}
+
+/* ------------------------------------------------- AI-writing screening */
+//
+// Everything below is built with DOM calls rather than innerHTML: the quoted
+// contexts come straight out of a model's answer.
+//
+// The design rule here is that the NUMBER IS NEVER THE HEADLINE ON ITS OWN.
+// A percentage with no explanation reads as a verdict, and this is a bundle of
+// regexes and a compression ratio — so the band, the caveat and the list of
+// phrases that actually tripped it are rendered alongside it, always.
+
+/** A compact "N% — Band" pill plus the standing caveat. */
+function screeningHeadline(screening) {
+  const row = document.createElement('div');
+  row.className = 'screen-headline';
+
+  const pill = document.createElement('span');
+  pill.className = 'screen-pill';
+  pill.textContent = `${screening.humanConfidencePct}%`;
+  pill.title = 'Human-writing confidence from this app\'s own heuristic.';
+  row.appendChild(pill);
+
+  const band = document.createElement('span');
+  band.className = 'screen-band';
+  band.textContent = `${screening.band} AI-signal`;
+  row.appendChild(band);
+
+  if (screening.needsReview) {
+    const flag = document.createElement('span');
+    flag.className = 'screen-review';
+    flag.textContent = 'review recommended';
+    flag.title = 'At least one exact, documented AI-writing marker was found, whatever the number says.';
+    row.appendChild(flag);
+  }
+  return row;
+}
+
+const SCREEN_CAVEAT =
+  'This is a heuristic, not a verdict: it counts documented formulaic phrasings and measures ' +
+  'sentence rhythm. Formal, technical and non-native English writing score low for reasons that ' +
+  'have nothing to do with who wrote them. It is not evidence of authorship, and it predicts ' +
+  'nothing about what any other detection tool would say.';
+
+function screeningCaveat() {
+  const p = document.createElement('p');
+  p.className = 'screen-caveat';
+  p.textContent = SCREEN_CAVEAT;
+  return p;
+}
+
+/** The list of specific phrases/patterns/metrics that fired — the useful part. */
+function signalList(signals) {
+  const ul = document.createElement('ul');
+  ul.className = 'screen-signals';
+  if (signals.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'screen-none';
+    li.textContent = 'Nothing on the checklist fired.';
+    ul.appendChild(li);
+    return ul;
+  }
+  for (const s of signals) {
+    const li = document.createElement('li');
+    const label = document.createElement('span');
+    label.className = 'sig-label';
+    label.textContent = s.count > 1 ? `${s.label} ×${s.count}` : s.label;
+    li.appendChild(label);
+
+    const stage = document.createElement('span');
+    stage.className = 'sig-stage';
+    stage.textContent = ` stage ${s.stage}`;
+    li.appendChild(stage);
+
+    for (const ctx of s.contexts.slice(0, 3)) {
+      const q = document.createElement('div');
+      q.className = 'sig-context';
+      q.textContent = ctx;
+      li.appendChild(q);
+    }
+    ul.appendChild(li);
+  }
+  return ul;
+}
+
+/** Screening of the winning answer, plus the per-agent column. */
+function addScreening(screening) {
+  const details = document.createElement('details');
+  details.className = 'ranking screening';
+  const summary = document.createElement('summary');
+  summary.textContent =
+    `Writing screen — ${screening.humanConfidencePct}% human-writing confidence ` +
+    `(${screening.band} AI-signal, ${screening.signals.length} signal${screening.signals.length === 1 ? '' : 's'} fired)`;
+  details.appendChild(summary);
+
+  details.appendChild(screeningHeadline(screening));
+  details.appendChild(screeningCaveat());
+  details.appendChild(signalList(screening.signals));
+
+  if (screening.panel?.length > 1) {
+    const p = document.createElement('p');
+    p.className = 'screen-panel';
+    p.textContent =
+      'Every panel answer, ranked: ' +
+      screening.panel.map((a) => `#${a.rank} agent ${a.agentNumber} ${a.humanConfidencePct}%`).join(' · ');
+    details.appendChild(p);
+  }
+
+  thread.appendChild(details);
+  thread.scrollTop = thread.scrollHeight;
+}
+
+/** Rewrite mode's before/after, opened by default — it is the whole point. */
+function addRewriteReport(rw) {
+  const details = document.createElement('details');
+  details.className = 'ranking rewrite-report';
+  details.open = true;
+  const summary = document.createElement('summary');
+  const sign = rw.deltaPct > 0 ? '+' : '';
+  summary.textContent =
+    `Rewrite — ${rw.before.humanConfidencePct}% → ${rw.after.humanConfidencePct}% ` +
+    `(${sign}${rw.deltaPct} on this app's own screen)`;
+  details.appendChild(summary);
+
+  const caveat = screeningCaveat();
+  details.appendChild(caveat);
+
+  if (rw.shortSample) {
+    const note = document.createElement('p');
+    note.className = 'screen-caveat';
+    note.textContent =
+      'The source was short, so the statistical stage declined to score it and these two numbers are ' +
+      'mostly noise. The list of phrases below is still meaningful.';
+    details.appendChild(note);
+  }
+  if (rw.truncated) {
+    const note = document.createElement('p');
+    note.className = 'screen-caveat';
+    note.textContent = `Only the first ${rw.sourceChars.toLocaleString()} characters were rewritten.`;
+    details.appendChild(note);
+  }
+
+  for (const [title, side] of [['Before', rw.before], ['After', rw.after]]) {
+    const h = document.createElement('div');
+    h.className = 'rewrite-side';
+    h.textContent = `${title}: ${side.humanConfidencePct}% — ${side.band} AI-signal`;
+    details.appendChild(h);
+    details.appendChild(signalList(side.signals));
+  }
+
+  thread.appendChild(details);
+  thread.scrollTop = thread.scrollHeight;
+}
+
+/** Pre-`status` provenance: what is about to be rewritten, and from where. */
+function addRewriteSource(evt) {
+  const bits = [
+    evt.origin === 'attachments'
+      ? `Rewriting ${evt.files?.join(', ') ?? 'the attached file(s)'}`
+      : 'Rewriting the text you pasted',
+    `${evt.chars.toLocaleString()} characters`,
+  ];
+  if (evt.truncated) bits.push(`truncated to the first ${evt.maxChars.toLocaleString()}`);
+  if (evt.shortSample) bits.push('short sample — the before/after numbers will be noisy');
+  addNote(`${bits.join(' · ')}.`);
 }
 
 function addImageCard(dataUrl, prompt, { mimeType = 'image/png', bytes = 0 } = {}) {
@@ -772,7 +1077,8 @@ composer.addEventListener('submit', async (e) => {
   // Staged images and uploaded documents are Council-mode affordances — the
   // image GENERATOR takes a prompt, not references — so both are ignored (and
   // left staged) when this turn is an image request.
-  const images = wantsImage ? [] : staged.map((s) => s.dataUrl);
+  // Rewrite mode takes prose and documents, not pictures.
+  const images = wantsImage || mode === 'rewrite' ? [] : staged.map((s) => s.dataUrl);
   const uploadIds = wantsImage ? [] : attached.map((f) => f.id);
   const sentNames = wantsImage ? [] : attached.map((f) => f.name);
   // An image or a document on its own is a legitimate council question; text
@@ -844,22 +1150,32 @@ async function runChat(message, images = [], uploadIds = []) {
   // concern of the request itself.
   // Web access is a Council-mode affordance, like code mode and attachments.
   const useWeb = mode === 'chat' && Boolean(webCheckbox && webCheckbox.checked);
+  // Rewrite mode always screens server-side, so sending the flag there would
+  // be noise; in chat mode it is the user's toggle.
+  const useScreen = mode === 'chat' && Boolean(screenCheckbox && screenCheckbox.checked);
+  // Read once, from the same helper setMode uses, so the affordances on screen
+  // and the `mode` on the wire can never disagree.
+  const subMode = activeSubMode();
 
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       message,
-      ...(mode === 'chat' && codeModeToggle?.checked
+      ...(mode === 'rewrite' ? { mode: 'rewrite' } : {}),
+      ...(subMode === 'code'
         ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
         : {}),
-      ...(mode === 'chat' && !codeModeToggle?.checked && notesModeToggle?.checked
+      ...(subMode === 'notes'
         ? {
             mode: 'notes',
             ...(notesFormatSelect?.value ? { notesFormat: notesFormatSelect.value } : {}),
             ...(notesSubjectInput?.value.trim() ? { notesSubject: notesSubjectInput.value.trim() } : {}),
           }
         : {}),
+      // Orthogonal to `mode`: notes + screen, or code + screen, are both
+      // legitimate runs and the server composes the criteria for them.
+      ...(useScreen ? { screen: true } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(uploadIds.length > 0 ? { uploadIds } : {}),
       ...(useWeb ? { web: true } : {}),
@@ -939,6 +1255,9 @@ async function runChat(message, images = [], uploadIds = []) {
     } else if (evt.type === 'workspace') {
       addProvenance(evt);
       thread.appendChild(splash); // keep the live splash at the bottom
+    } else if (evt.type === 'rewrite-source') {
+      addRewriteSource(evt);
+      thread.appendChild(splash); // keep the live splash at the bottom
     } else if (evt.type === 'result') {
       splash.remove();
       if (!evt.result.ok) {
@@ -962,6 +1281,10 @@ async function runChat(message, images = [], uploadIds = []) {
         addMessage(evt.result.winner.content, 'bot');
       }
       if (pendingSources) addSources(pendingSources);
+      // Rewrite mode's before/after supersedes the plain screening card — it
+      // contains the same "after" data plus the comparison.
+      if (evt.result.rewrite) addRewriteReport(evt.result.rewrite);
+      else if (evt.result.screening) addScreening(evt.result.screening);
       addRanking(evt.result);
     } else if (evt.type === 'error') {
       splash.querySelector('.txt').textContent = `Error: ${evt.message}`;
@@ -1019,11 +1342,17 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
     limits.allowedExtensions = cfg.allowedExtensions;
     docFileInput.accept = cfg.allowedExtensions.map((e) => `.${e}`).join(',');
   }
+  // Only offer screening if the server has it. setMode is still the single
+  // writer for the affordance — this only records that it exists.
+  if (screenToggle && cfg.screening?.enabled) {
+    screenToggle.dataset.enabled = '1';
+    setMode(mode);
+  }
   // Only offer the toggle if the server will honour it. When no search
   // provider is reachable it still has a job: pasted links are read.
   if (webToggle && cfg.webEnabled) {
     webToggle.dataset.enabled = '1';
-    webToggle.hidden = mode !== 'chat';
+    setMode(mode); // setMode is the single writer for the affordance
     if (cfg.webSearchProvider === 'none') {
       webToggle.title = 'No search provider is configured — pasting a link still reads that page.';
     }

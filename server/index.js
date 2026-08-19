@@ -19,6 +19,15 @@ import {
   buildCodeContext,
 } from './codeMode.js';
 import { extractCodeBlocks, withFileNames } from './codeBlocks.js';
+import { runDetection, bandFor, DETECTION_CAVEATS, STAGE3_MIN_WORDS } from './aiDetection.js';
+import { NATURALNESS_WEIGHT } from './scoring.js';
+import {
+  buildRewriteContribution,
+  buildRewriteQuestion,
+  resolveRewriteSource,
+  MAX_REWRITE_CHARS,
+  MEANINGFUL_SOURCE_WORDS,
+} from './rewriteMode.js';
 import {
   NOTES_FORMAT_IDS,
   DEFAULT_NOTES_FORMAT,
@@ -93,6 +102,13 @@ const uploadLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: U
 // — a separate instance, but the same size, because the upstream cost is the same.
 const skillLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: RATE_LIMIT_MAX });
 const ingestLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: INGEST_RATE_LIMIT_MAX });
+// /api/screen spends no upstream calls at all — it is regexes and one deflate
+// — so it gets the loosest bucket of the lot. It still gets one: the work is
+// CPU-bound in the same single process that has council runs to serve, and
+// MAX_SCREEN_CHARS of text hashed through seven signals is not free.
+const SCREEN_RATE_LIMIT_MAX = Number(process.env.SCREEN_RATE_LIMIT_MAX) || 60;
+const screenLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: SCREEN_RATE_LIMIT_MAX });
+const MAX_SCREEN_CHARS = Number(process.env.MAX_SCREEN_CHARS) || MAX_REWRITE_CHARS;
 
 /**
  * Test seam: empty EVERY limiter's bucket. The limiters are module-level
@@ -105,7 +121,7 @@ const ingestLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: I
  * surfaces much later as an unrelated flake. If you add a limiter, add it here.
  */
 export function resetRateLimiters() {
-  for (const limiter of [chatLimiter, imageLimiter, uploadLimiter, skillLimiter, ingestLimiter]) {
+  for (const limiter of [chatLimiter, imageLimiter, uploadLimiter, skillLimiter, ingestLimiter, screenLimiter]) {
     limiter.reset?.();
   }
 }
@@ -333,11 +349,32 @@ app.get(
       maxWorkspaceArchiveBytes: MAX_WORKSPACE_ARCHIVE_BYTES,
       maxSkillsPerChat: MAX_SKILLS_PER_CHAT,
       workspacesEphemeral: true,
+      // AI-writing screening. Everything the UI needs to describe the feature
+      // HONESTLY without hardcoding claims of its own — including the caveats
+      // themselves, so the disclaimer in the browser and the one in the API
+      // response can never drift apart.
+      screening: {
+        enabled: true,
+        heuristic: true,
+        naturalnessWeight: NATURALNESS_WEIGHT,
+        minWordsForStatisticalStage: STAGE3_MIN_WORDS,
+        maxScreenChars: MAX_SCREEN_CHARS,
+        maxRewriteChars: MAX_REWRITE_CHARS,
+        caveats: DETECTION_CAVEATS,
+        // Stated in the payload so no client can present the number as a
+        // prediction about somebody else's detector.
+        predictsThirdPartyDetectors: false,
+      },
     });
   }),
 );
 
-export const CHAT_MODES = ['chat', 'code', 'notes'];
+// `notes` and `rewrite` are full modes rather than flags because each changes
+// what is being asked for (structure THIS source material as notes / rewrite
+// THIS text) rather than how the answer is scored; `screen` stays a flag
+// because it is orthogonal to every mode — a notes-mode or code-mode run can
+// be screened too.
+export const CHAT_MODES = ['chat', 'code', 'notes', 'rewrite'];
 
 /** Cap on the free-text module/subject label notes mode puts in the header. */
 export const MAX_NOTES_SUBJECT_CHARS = 120;
@@ -635,6 +672,20 @@ export function validateChatRequest(body) {
     notesSubject = rawNotesSubject.trim();
   }
 
+  // --- AI-writing screening ------------------------------------------------
+  // Absent-key like everything else: `{ message }` stays exactly `{ message }`.
+  // `mode: 'rewrite'` ACTIVATES screening the way `mode: 'code'` activates
+  // `language` — a rewrite that did not report its before/after score would be
+  // a black box, so the mode brings the flag with it and an explicit
+  // `screen: false` alongside it is overridden rather than honoured.
+  const { screen } = body;
+  if (screen !== undefined && typeof screen !== 'boolean') {
+    return {
+      error: { status: 400, body: { error: 'invalid_screen', message: 'screen must be a boolean when present.' } },
+    };
+  }
+  const screening = mode === 'rewrite' ? true : screen;
+
   // --- attachments ---------------------------------------------------------
   // MERGE NOTE: adapted from feat/files, which returned `uploadIds: []` on
   // every request. Under the absent-key convention documented above the key
@@ -725,6 +776,8 @@ export function validateChatRequest(body) {
     message: trimmed || (images.length > 0 ? DEFAULT_IMAGE_PROMPT : trimmed),
     ...(mode === 'code' ? { mode, language } : {}),
     ...(mode === 'notes' ? { mode, notesFormat, ...(notesSubject === undefined ? {} : { notesSubject }) } : {}),
+    ...(mode === 'rewrite' ? { mode } : {}),
+    ...(screening === undefined ? {} : { screen: screening }),
     ...(images.length > 0 ? { images } : {}),
     ...(uploadIds.length > 0 ? { uploadIds } : {}),
     ...(web === undefined ? {} : { web }),
@@ -1073,6 +1126,21 @@ app.post(
       }
       attachedFiles.push(entry);
     }
+
+    // Rewrite mode resolves its source text BEFORE the stream opens, so
+    // "there is nothing here to rewrite" is a clean 400 rather than a stream
+    // that runs 28 models over an empty string.
+    const isRewrite = validated.mode === 'rewrite';
+    const rewriteSource = isRewrite
+      ? resolveRewriteSource({ message: validated.message, attachedFiles })
+      : null;
+    if (isRewrite && !rewriteSource.text.trim()) {
+      return res.status(400).json({
+        error: 'nothing_to_rewrite',
+        message: 'Rewrite mode needs some prose: type it, or attach a file whose text can be extracted.',
+      });
+    }
+
     // Two ways into web retrieval: the explicit `web: true` flag, or a bare
     // http(s) URL typed into the message. A pasted URL alone reads those pages
     // only and never spends a search — the user already said what to read.
@@ -1085,12 +1153,16 @@ app.post(
     // them builds anything, so a source truncates its own text with its own
     // marker rather than being cut blind by assembleCouncilContext later. Each
     // source's own cap still applies as a ceiling — this can only shrink it.
+    // In rewrite mode the attached text IS the thing being rewritten and
+    // travels in the user turn, so it must not ALSO be spent out of the shared
+    // context budget as background material — that would send every model the
+    // same document twice.
     const contextShares = allocateContextBudget([
-      attachedFiles.length > 0 && 'attachments',
+      !isRewrite && attachedFiles.length > 0 && 'attachments',
       wantsWeb && 'web',
       (validated.workspaceId || validated.skillIds?.length) && 'workspace',
     ]);
-    const attachments = buildAttachmentContext(attachedFiles, {
+    const attachments = buildAttachmentContext(isRewrite ? [] : attachedFiles, {
       budgetChars: Math.min(MAX_ATTACHMENT_PROMPT_CHARS, contextShares.attachments ?? MAX_ATTACHMENT_PROMPT_CHARS),
     });
 
@@ -1149,6 +1221,29 @@ app.post(
 
       const isCode = validated.mode === 'code';
       const isNotes = validated.mode === 'notes';
+      // Screening is orthogonal to mode, and rewrite mode forces it on (see
+      // validateChatRequest).
+      const wantsScreen = validated.screen === true;
+
+      // Pre-`status` provenance event — see the SSE EVENT TAXONOMY note above.
+      // It describes the INPUT ("this is the text I am about to rewrite, from
+      // here, this long, cut at N characters"), so it goes out early on its own
+      // event; the before/after SCORES are output and ride on `result`.
+      if (isRewrite) {
+        send({
+          type: 'rewrite-source',
+          origin: rewriteSource.origin,
+          chars: rewriteSource.chars,
+          includedChars: rewriteSource.text.length,
+          truncated: rewriteSource.truncated,
+          maxChars: MAX_REWRITE_CHARS,
+          ...(rewriteSource.names.length ? { files: rewriteSource.names } : {}),
+          // Below this the detector's statistical stage declines to produce an
+          // estimate, so the before/after numbers would be mostly noise. Said
+          // up front rather than presented afterwards as if it were solid.
+          shortSample: rewriteSource.text.split(/\s+/).filter(Boolean).length < MEANINGFUL_SOURCE_WORDS,
+        });
+      }
 
       // ---- Pre-council retrieval -------------------------------------
       // Runs ONCE, before the fan-out, and its output rides along as
@@ -1215,6 +1310,9 @@ app.post(
           systemPrompt: buildNotesSystemPrompt(validated.notesFormat),
           extraContext: buildNotesContext(validated.notesFormat, validated.notesSubject ?? null),
         },
+        // Rewrite contributes a systemPrompt only; the text it rewrites rides
+        // in the user turn. See server/rewriteMode.js for why.
+        isRewrite && buildRewriteContribution(),
         attachments.context && { source: 'attachments', extraContext: attachments.context },
         (augmentation.systemPrompt || augmentation.extraContext) && {
           source: 'workspace',
@@ -1229,21 +1327,35 @@ app.post(
       ]);
 
       const result = await runCouncil({
-        question: validated.message,
+        question: isRewrite ? buildRewriteQuestion(rewriteSource, validated.message) : validated.message,
         images,
         config: { baseUrl, apiKey, models: panel },
         systemPrompt: context.systemPrompt,
         extraContext: context.extraContext,
-        ...(isCode ? { scoring: { mode: 'code', language: validated.language } } : {}),
+        // ONE `scoring` object, assembled once. Two independent axes, exactly
+        // as criteriaFor() composes them: MODE picks the base criteria set
+        // (code or notes), and screening layers `naturalness` on top of
+        // whichever base that is. A notes run with the screen toggle on is a
+        // legitimate request and gets both.
+        //
         // Notes scoring measures the answer AGAINST the material it was
         // written from, so the assembled context (minus notes' own directive)
         // is handed to the criteria factory to close over.
-        ...(isNotes
+        //
+        // Absent entirely when none of the three applies, so an ordinary chat
+        // run still reaches scoreAndRank with `{}` exactly as before.
+        ...(isCode || isNotes || wantsScreen
           ? {
               scoring: {
-                mode: 'notes',
-                notesFormat: validated.notesFormat,
-                sourceText: sourceMaterialFor(attachments, augmentation, webContext),
+                ...(isCode ? { mode: 'code', language: validated.language } : {}),
+                ...(isNotes
+                  ? {
+                      mode: 'notes',
+                      notesFormat: validated.notesFormat,
+                      sourceText: sourceMaterialFor(attachments, augmentation, webContext),
+                    }
+                  : {}),
+                ...(wantsScreen ? { naturalness: true } : {}),
               },
             }
           : {}),
@@ -1275,6 +1387,64 @@ app.post(
         });
       }
 
+      // Screening output rides on `result` rather than getting its own SSE
+      // event — it is derived FROM the winning answer, so it cannot exist
+      // until the answer does. Same rule as code mode's parsed blocks; see the
+      // SSE EVENT TAXONOMY note above.
+      if (wantsScreen && result.ok) {
+        const winner = runDetection(result.winner.content);
+        result.screening = {
+          ...winner,
+          // The naturalness criterion already scored every panel answer, so
+          // this is the SAME number the ranking used — a per-agent column,
+          // not a second opinion that could disagree with the matrix.
+          panel: result.matrix.map((m) => ({
+            agentNumber: m.agentNumber,
+            rank: m.rank,
+            humanConfidencePct: m.criteriaScores.naturalness,
+            band: bandFor(m.criteriaScores.naturalness),
+          })),
+          // Restated on the wire. A client that renders only the percentage is
+          // rendering it wrong, and these two keys are how it finds out.
+          heuristic: true,
+          predictsThirdPartyDetectors: false,
+        };
+      }
+
+      if (isRewrite && result.ok) {
+        const before = runDetection(rewriteSource.text);
+        const after = result.screening;
+        result.rewrite = {
+          mode: 'rewrite',
+          origin: rewriteSource.origin,
+          sourceChars: rewriteSource.chars,
+          truncated: rewriteSource.truncated,
+          before: {
+            humanConfidencePct: before.humanConfidencePct,
+            band: before.band,
+            needsReview: before.needsReview,
+            wordCount: before.wordCount,
+            signals: before.signals,
+          },
+          after: {
+            humanConfidencePct: after.humanConfidencePct,
+            band: after.band,
+            needsReview: after.needsReview,
+            wordCount: after.wordCount,
+            signals: after.signals,
+          },
+          deltaPct: after.humanConfidencePct - before.humanConfidencePct,
+          // Both numbers come from the same heuristic, so the DELTA is the
+          // only part worth reading: "this draft has fewer of the formulaic
+          // tells the screen looks for than the original did". It is not
+          // evidence about authorship and not a prediction about any other
+          // tool's verdict.
+          heuristic: true,
+          predictsThirdPartyDetectors: false,
+          shortSample: before.wordCount < MEANINGFUL_SOURCE_WORDS,
+        };
+      }
+
       send({ type: 'result', result });
     } catch (err) {
       console.error('[chat] council run failed:', err);
@@ -1284,6 +1454,61 @@ app.post(
     }
   }),
 );
+
+/**
+ * Validates an /api/screen body. Same `{ value } | { error: { status, body } }`
+ * contract as validateChatRequest and validateImageRequest, hence pure and
+ * unit-testable.
+ */
+export function validateScreenRequest(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: { status: 400, body: { error: 'invalid_body', message: 'Request body must be a JSON object.' } } };
+  }
+  const { text } = body;
+  if (typeof text !== 'string') {
+    return { error: { status: 400, body: { error: 'invalid_text', message: 'text is required and must be a string.' } } };
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { error: { status: 400, body: { error: 'empty_text', message: 'text must not be empty.' } } };
+  }
+  if (trimmed.length > MAX_SCREEN_CHARS) {
+    return {
+      error: {
+        status: 413,
+        body: {
+          error: 'text_too_long',
+          message: `text must be ${MAX_SCREEN_CHARS} characters or fewer (got ${trimmed.length}).`,
+        },
+      },
+    };
+  }
+  return { text: trimmed };
+}
+
+// Screen a piece of text on its own, with no council run behind it. Plain
+// JSON in, plain JSON out: the detector is fully offline and synchronous, so
+// there is nothing to stream and no upstream call to make.
+app.post('/api/screen', (req, res) => {
+  const validated = validateScreenRequest(req.body ?? null);
+  if (validated.error) return res.status(validated.error.status).json(validated.error.body);
+  if (limited(screenLimiter, req, res, 'screening requests')) return;
+
+  const report = runDetection(validated.text);
+  res.json({
+    ok: true,
+    ...report,
+    // Not decoration, and not removable: a bare percentage handed to a caller
+    // with no context is the exact misuse this feature has to avoid.
+    heuristic: true,
+    predictsThirdPartyDetectors: false,
+    disclaimer:
+      'A heuristic over documented AI-writing tells, not a verdict on authorship. ' +
+      'AI-detection heuristics misfire most on non-native English, formal or technical registers, ' +
+      'templated documents and short samples. This score is not calibrated against, and predicts ' +
+      'nothing about, any third-party detector.',
+  });
+});
 
 /**
  * Validates an /api/image body. Same shape and same contract as

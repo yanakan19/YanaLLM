@@ -946,8 +946,8 @@ deliberate — **do not "unify" them**:
 
 | Kind | Events | When | Why |
 | --- | --- | --- | --- |
-| **Progress / provenance** — its own event, emitted *before* the council's `status` events | `attachments`, `vision`, `sources`, `workspace` | as soon as the input is resolved, while the council is still running | These describe what went **into** the prompt. "Your 80-page PDF was truncated", "only 2 of 28 agents can see images", "these 4 pages were fetched" are only actionable if they arrive *before* the answer — the user can still narrow the question. |
-| **Structured output** — a payload on the existing `result` event | `result.code` (code mode's parsed blocks), `result.notes` (notes mode's parsed document) | with the final result | This is derived **from** the winning answer, so it cannot exist until the answer does, and it belongs to the result rather than being a separate arrival. It also keeps the event vocabulary small. |
+| **Progress / provenance** — its own event, emitted *before* the council's `status` events | `attachments`, `vision`, `sources`, `workspace`, `rewrite-source` | as soon as the input is resolved, while the council is still running | These describe what went **into** the prompt. "Your 80-page PDF was truncated", "only 2 of 28 agents can see images", "these 4 pages were fetched" are only actionable if they arrive *before* the answer — the user can still narrow the question. |
+| **Structured output** — a payload on the existing `result` event | `result.code` (code mode's parsed blocks), `result.notes` (notes mode's parsed document), `result.screening`, `result.rewrite` | with the final result | This is derived **from** the winning answer, so it cannot exist until the answer does, and it belongs to the result rather than being a separate arrival. It also keeps the event vocabulary small. Screening is a *flag*, not a mode, so `result.notes` and `result.screening` can and do appear on the same payload. |
 
 The test when adding something: does it describe the **input** (own event,
 emitted early) or the **output** (payload on `result`)? The same comment
@@ -960,7 +960,7 @@ Every optional field follows the **absent-key** convention:
 no `images: []`, no `uploadIds: []`, no `web: false`. A key appears only when
 the caller actually supplied it, or when a mode genuinely activates it
 (`mode: 'code'` brings `language` with it, `mode: 'notes'` brings
-`notesFormat`). This keeps the shape of the
+`notesFormat`, and `mode: 'rewrite'` brings `screen: true`). This keeps the shape of the
 overwhelmingly common request untouched as features are added, and it is why
 the original exact-shape `toEqual` assertions in
 `tests/validateChatRequest.test.js` still pass unmodified. Downstream code
@@ -969,7 +969,8 @@ reads `validated.uploadIds ?? []` and `validated.web === true`.
 ## Composing context
 
 Several features can each want a say in the prompt for one question: code
-mode's directive, notes mode's directive, attached files, a workspace +
+mode's directive, notes mode's directive, rewrite mode's directive, attached
+files, a workspace +
 skills, and web retrieval. Each one
 would naturally set `runCouncil()`'s `systemPrompt` / `extraContext` — and if
 two are active at once, the second silently erases the first, so a user's
@@ -1288,6 +1289,196 @@ Relevant environment variables: `WORKSPACE_TTL_MS`,
 `WORKSPACE_CLONE_TIMEOUT_MS`, `WORKSPACE_ALLOWED_GIT_HOSTS`,
 `INGEST_RATE_LIMIT_MAX`, `MAX_SKILLS_PER_CHAT`.
 
+## AI-writing screening & rewrite mode
+
+Two independent things, either usable without the other:
+
+* a **screening toggle** (`screen: true` on `/api/chat`, `🔍 Screen writing` in
+  the UI) that runs a three-stage AI-writing screen over the winning answer and
+  over every panel answer, and reports which specific phrases and patterns
+  tripped it;
+* a **rewrite mode** (`mode: "rewrite"`, `✍️ Rewrite` in the UI) that takes
+  prose — typed, or from an attached file — and asks the council to rewrite it
+  so it reads less like default LLM output, then screens the result and reports
+  the before/after score.
+
+### Read this before you read a number
+
+**This is a heuristic. It is not an authority, and it is not evidence.**
+
+The screen is a pile of regexes, some sentence-length arithmetic and a zlib
+compression ratio. Nothing in it was trained on anything and nothing in it has
+a validated false-positive rate. AI-detection tools in general are documented
+to misfire hardest on **non-native English writers** and on **formal,
+academic, legal and technical registers** — prose that is deliberately uniform,
+careful and impersonal looks exactly like the thing these statistics flag, no
+matter who wrote it. Short samples make it worse: below ~80 words the
+statistical stage refuses to produce an estimate at all, and says so.
+
+A low score means "this draft contains a lot of the formulaic phrasings on a
+public checklist". It does not mean a machine wrote it. Treat the **list of
+flagged phrases** as the output — that is why every stage names the exact
+word, pattern or statistic that fired and quotes its context — and treat the
+percentage as a rough ordering, never a verdict. The UI never shows the number
+without the band, the caveat and the flagged phrases; a client that renders the
+percentage alone is rendering it wrong.
+
+**Scores here predict nothing about any third-party detector.** This screen is
+not calibrated against Turnitin, GPTZero, Originality or anything else, shares
+no signals with them, and makes no claim about what they would say. `/api/screen`,
+the `result.screening` payload and `/api/config` all carry
+`predictsThirdPartyDetectors: false` for exactly this reason.
+
+### About rewrite mode
+
+Rewrite mode is a **prose-quality tool**. The tells it removes — "delve",
+"tapestry", "it is important to note", every paragraph the same length, a
+concluding paragraph nobody asked for — make writing worse on its own terms,
+whoever produced it, and taking them out is editing. That is the whole claim.
+Using it to present machine-assisted writing as your own where that is
+prohibited — academic submission being the obvious case — is your
+responsibility and your risk; no toggle, flag or score in this app changes
+that, and the before/after number is this app's own heuristic talking to
+itself, not a measure of whether anything would "pass". The prompt is also
+explicitly forbidden from adding, removing or altering any claim, figure, name
+or citation, so a rewrite that invents a detail is a bug, not a feature.
+
+### What the screen actually does
+
+Ported from [YanaAIDetection](https://github.com/yanakan19/YanaAIDetection)
+(Python) into `server/aiDetection.js`. Three stages, in this order, weighted
+25 / 30 / 45 into one combined AI-likelihood score, reported as
+`human_confidence_pct = 100 − combined`:
+
+| Stage | Checks | Why here |
+| --- | --- | --- |
+| **1. Lexicon / pattern filter** | Exact words, phrases and rhetorical patterns from the Wikipedia essay ["Signs of AI writing"](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing), plus em-dash density | Runs first: pure pattern matching, no statistics, and every hit is citable against a public source |
+| **2. Stylistic self-check** | Sentence-length variance (burstiness), opening-word variety, concrete-detail density, filler/hedge phrases | Measures the *shape* of the prose rather than exact words. Fully deterministic |
+| **3. Statistical detector** | Weighted signals: burstiness, formulaic markers, transition density, lexical smoothness, structured-answer shape, compressibility, passive-voice density | The most holistically tuned set, so it carries the most weight. Declines to score below 80 words |
+
+Bands are on the **human-writing** percentage, so "Very Low" is the best
+outcome (very low AI signal): 95–100 Very Low · 90–94 Low · 80–89 Moderate ·
+70–79 Elevated · under 70 High. Any Stage 1 hit also sets `needsReview`
+independently of the arithmetic — an exact, citable tell is worth surfacing
+even when the numbers look fine.
+
+#### Port fidelity
+
+`tests/aiDetection.test.js` pins **golden values taken from a run of the
+original Python pipeline** over that repo's own two example texts (copied
+byte-for-byte into `tests/fixtures/aidetect/`): every stage score, band,
+verdict, summary string and signal value. The port is demonstrably faithful,
+not approximately similar. Three deliberate differences, all covered by tests:
+
+1. **`pyRound`.** Python's `round()` is round-half-to-even; JavaScript's
+   `Math.round()` is round-half-up. `pyRound()` reproduces Python's behaviour
+   so the two agree on the exact integer.
+2. **The sibling-package shim is dropped.** Stage 3 in the Python original
+   first tries to import a sibling `tools/ai-detector` package and falls back
+   to a vendored copy when it is absent. There is no such package here, so only
+   the vendored branch — the one that runs in every standalone install — is
+   ported, and `source` reports `'vendored'`.
+3. **zlib build.** Stage 3's `compressibility` signal compresses the text.
+   Node's bundled zlib emits a slightly smaller deflate stream than CPython's
+   for the same input (489 vs 499 bytes on the fixture, at every level), moving
+   the ratio by ~0.01. That is a library difference, not a porting error, and
+   cannot be tuned away from JavaScript. On text sitting exactly on the 0.55
+   threshold it is worth at most ~0.5 points of Stage 3's score and ~0.2 of the
+   combined score. Both fixtures clamp to 0 either way.
+
+### The naturalness criterion
+
+This is the part that fits the architecture rather than sitting beside it. With
+screening on, `server/scoring.js` adds a **`naturalness` criterion to the
+scoring matrix**, so the council *selects* the answer with the fewest formulaic
+tells instead of merely labelling whichever answer won for other reasons. 28
+candidates already exist; ranking them on this costs a few regexes each.
+
+* Weight **0.2**. Deliberately not dominant: an answer that reads beautifully
+  and addresses the wrong question is still a bad answer, so `relevance` (0.272
+  after rescaling) keeps outranking it.
+* The base criteria are rescaled by `1 − 0.2` so the total still sums to 1 and
+  their relative proportions are untouched.
+* It layers on top of **whichever** base set applies, so a code-mode run can be
+  screened too — screening is orthogonal to mode.
+* `criteriaFor()` still returns the module-level `CRITERIA` **by reference**
+  for every request that does not pass `naturalness: true`, which is asserted
+  directly in `tests/naturalnessScoring.test.js`. An unscreened run is
+  byte-for-byte the run it always was.
+* The score is `runDetection(content).humanConfidencePct` — synchronous, pure,
+  and taking the unchanged `{ content, question }` signature, exactly like
+  every code-mode criterion.
+
+`result.screening.panel` reports the *same* numbers the ranking used, not a
+second opinion that could disagree with the matrix.
+
+### API
+
+```jsonc
+// Screen a piece of text on its own. No council run, no upstream call —
+// the detector is fully offline and synchronous.
+POST /api/screen
+{ "text": "…" }
+// 200
+{ "ok": true,
+  "humanConfidencePct": 49, "combinedAiScore": 51, "band": "High",
+  "needsReview": true, "headline": "49% — High (combined AI-likelihood 51/100)",
+  "signals": [ { "stage": 1, "kind": "stock_phrase",
+                 "label": "it is important to note", "count": 1,
+                 "contexts": ["…In conclusion, it is important to note that…"] } ],
+  "stages": { "lexicon": {…}, "stylistic": {…}, "statistical": {…} },
+  "caveats": […], "heuristic": true, "predictsThirdPartyDetectors": false,
+  "disclaimer": "…" }
+
+// Screen a council answer. Rides on the existing `result` event.
+POST /api/chat  { "message": "…", "screen": true }
+// → result.screening = { …the same report…, panel: [ { agentNumber, rank,
+//                        humanConfidencePct, band } ] }
+// → result.criteria now includes { key: "naturalness", weight: 0.2, … }
+
+// Rewrite. `mode: "rewrite"` activates screening the way `mode: "code"`
+// activates `language`, so `screen` need not be sent (and an explicit
+// `screen: false` alongside it is overridden — a rewrite that did not report
+// its own before/after would be a black box).
+POST /api/chat  { "mode": "rewrite", "message": "the prose to rewrite" }
+POST /api/chat  { "mode": "rewrite", "message": "keep it under 300 words",
+                  "uploadIds": ["up_…"] }   // the file's text is the source
+// → SSE `rewrite-source` (provenance, before the council's status events)
+// → result.rewrite = { origin, sourceChars, truncated, shortSample,
+//                      before: { humanConfidencePct, band, needsReview,
+//                                wordCount, signals }, after: { … },
+//                      deltaPct, heuristic: true,
+//                      predictsThirdPartyDetectors: false }
+```
+
+Errors: `invalid_screen` (400, `screen` not a boolean), `invalid_text` /
+`empty_text` (400) and `text_too_long` (413) on `/api/screen`, and
+`nothing_to_rewrite` (400, raised *before* the SSE stream opens so it is a real
+HTTP status).
+
+### Where the text to rewrite travels
+
+In the user turn, not as background context — that is where a model is least
+likely to treat it as material to answer questions *about*. So rewrite mode
+contributes a **systemPrompt only** to `server/contextAssembly.js`
+(`buildRewriteContribution()`), never an `extraContext`, and it is therefore
+absent from `SOURCE_PRIORITY`: nothing of its can be truncated by the shared
+budget, and its directive reads correctly wherever it lands in the
+concatenation. When a file is the source, that file is deliberately **excluded**
+from the attachments contribution, so the same document is never sent to every
+model twice.
+
+`MAX_REWRITE_CHARS` (default 12 000) caps the source; over that it is truncated
+and the `rewrite-source` event says so.
+
+### Limits and env vars
+
+`MAX_REWRITE_CHARS`, `MAX_SCREEN_CHARS` (defaults to the same),
+`SCREEN_RATE_LIMIT_MAX` (default 60/min — `/api/screen` spends no upstream
+calls, so it is the loosest bucket, but it is still CPU in the same process
+that serves council runs). Rewrite mode runs through `/api/chat` and draws on
+the ordinary chat rate limit; there is no bypass.
+
 ## Tests
 
 ```bash
@@ -1352,6 +1543,19 @@ path with the council mocked) and `workspaceEndpoints`. These never touch the
 network either — the one thing they cannot cover offline is a real `git
 clone`, which was verified separately by hand.
 
+AI-writing screening adds `tests/aiDetection.test.js` (the ported pipeline
+against golden values captured from the Python original, plus the empty/short/
+degenerate paths and `pyRound`'s half-to-even behaviour),
+`tests/naturalnessScoring.test.js` (the criterion's weights and ranking
+behaviour, and a direct assertion that `criteriaFor()` still returns `CRITERIA`
+**by reference** for every request that does not opt in),
+`tests/rewriteMode.test.js` (source resolution, prompt invariants, and the
+contextAssembly contribution composing rather than clobbering) and
+`tests/screeningEndpoint.test.js` (`/api/screen`, the `screen` flag and rewrite
+mode over real HTTP with the router mocked, including that the source text
+lands in the user turn and not in a system message). Nothing here reaches the
+network — the detector is fully offline by construction.
+
 ## Remote deployment
 
 See `deploy/fly/` for Fly.io configs (no VCN/networking setup required,
@@ -1366,6 +1570,10 @@ the exact `flyctl` commands.
   (daily quota resets, variable latency, no frontier models). The scoring
   matrix exists specifically to surface that: a bad answer ranks low and
   loses, rather than being trusted just because it's first.
+- The AI-writing screen is a heuristic with no validated false-positive
+  rate. It flags formal, technical and non-native English writing for reasons
+  unrelated to authorship, and it says nothing about what any third-party
+  detector would report. See "Read this before you read a number" above.
 - This is a reusable engine/starting point, not a finished product on its
   own — it needs a domain layered on top (see "Adapting this to a specific
   project" above) to be useful for an end user.
