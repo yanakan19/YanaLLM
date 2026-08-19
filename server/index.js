@@ -20,6 +20,15 @@ import {
 } from './codeMode.js';
 import { extractCodeBlocks, withFileNames } from './codeBlocks.js';
 import {
+  NOTES_FORMAT_IDS,
+  DEFAULT_NOTES_FORMAT,
+  notesFormatCatalog,
+  normalizeNotesFormat,
+  buildNotesSystemPrompt,
+  buildNotesContext,
+} from './notesMode.js';
+import { buildNotesDocument, UNINOTES_STYLE_URL } from './notesDoc.js';
+import {
   validateImages,
   resolveVisionModels,
   DEFAULT_IMAGE_PROMPT,
@@ -292,6 +301,13 @@ app.get(
       // The council WRITES code; it never runs it — see README "Code mode".
       modes: CHAT_MODES,
       codeLanguages: codeLanguageCatalog(),
+      // Notes mode: the output-format allowlist the UI's picker is built from.
+      // The council COMPOSES notes; it never compiles a PDF — see README
+      // "Notes mode".
+      notesFormats: notesFormatCatalog(),
+      defaultNotesFormat: DEFAULT_NOTES_FORMAT,
+      notesStyleUrl: UNINOTES_STYLE_URL,
+      maxNotesSubjectChars: MAX_NOTES_SUBJECT_CHARS,
       // The browser downscales and rejects against these before uploading, so
       // the caps live in one place and the UI never has to guess them.
       vision: {
@@ -321,7 +337,10 @@ app.get(
   }),
 );
 
-export const CHAT_MODES = ['chat', 'code'];
+export const CHAT_MODES = ['chat', 'code', 'notes'];
+
+/** Cap on the free-text module/subject label notes mode puts in the header. */
+export const MAX_NOTES_SUBJECT_CHARS = 120;
 
 /** Maps an extraction error code onto the HTTP status it should surface as. */
 function uploadErrorStatus(code) {
@@ -546,6 +565,76 @@ export function validateChatRequest(body) {
     language = canonical;
   }
 
+  // --- notes mode ----------------------------------------------------------
+  // Same shape as code mode: `mode: 'notes'` activates `notesFormat` (which
+  // defaults rather than being absent, exactly as `language` does), and an
+  // unknown format is a 4xx rather than a silent fallback. `notesSubject` is
+  // genuinely optional and stays absent unless supplied.
+  const { notesFormat: rawNotesFormat, notesSubject: rawNotesSubject } = body;
+  let notesFormat = DEFAULT_NOTES_FORMAT;
+  if (rawNotesFormat !== undefined && rawNotesFormat !== null && rawNotesFormat !== '') {
+    if (mode !== 'notes') {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'notes_format_requires_notes_mode',
+            message: 'notesFormat is only meaningful with mode: "notes". Set mode to "notes" or drop notesFormat.',
+          },
+        },
+      };
+    }
+    const canonicalFormat = typeof rawNotesFormat === 'string' ? normalizeNotesFormat(rawNotesFormat) : null;
+    if (!canonicalFormat) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'unsupported_notes_format',
+            message: `notesFormat must be one of the supported ids (got ${JSON.stringify(rawNotesFormat)}).`,
+            supportedNotesFormats: NOTES_FORMAT_IDS,
+          },
+        },
+      };
+    }
+    notesFormat = canonicalFormat;
+  }
+
+  let notesSubject;
+  if (rawNotesSubject !== undefined && rawNotesSubject !== null && rawNotesSubject !== '') {
+    if (mode !== 'notes') {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'notes_subject_requires_notes_mode',
+            message: 'notesSubject is only meaningful with mode: "notes". Set mode to "notes" or drop notesSubject.',
+          },
+        },
+      };
+    }
+    if (typeof rawNotesSubject !== 'string' || !rawNotesSubject.trim()) {
+      return {
+        error: {
+          status: 400,
+          body: { error: 'invalid_notes_subject', message: 'notesSubject must be a non-empty string when present.' },
+        },
+      };
+    }
+    if (rawNotesSubject.trim().length > MAX_NOTES_SUBJECT_CHARS) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'invalid_notes_subject',
+            message: `notesSubject must be ${MAX_NOTES_SUBJECT_CHARS} characters or fewer.`,
+          },
+        },
+      };
+    }
+    notesSubject = rawNotesSubject.trim();
+  }
+
   // --- attachments ---------------------------------------------------------
   // MERGE NOTE: adapted from feat/files, which returned `uploadIds: []` on
   // every request. Under the absent-key convention documented above the key
@@ -635,6 +724,7 @@ export function validateChatRequest(body) {
     // the user turn is never empty.
     message: trimmed || (images.length > 0 ? DEFAULT_IMAGE_PROMPT : trimmed),
     ...(mode === 'code' ? { mode, language } : {}),
+    ...(mode === 'notes' ? { mode, notesFormat, ...(notesSubject === undefined ? {} : { notesSubject }) } : {}),
     ...(images.length > 0 ? { images } : {}),
     ...(uploadIds.length > 0 ? { uploadIds } : {}),
     ...(web === undefined ? {} : { web }),
@@ -882,6 +972,23 @@ app.delete('/api/skill/:id', (req, res) => {
   res.status(removed ? 200 : 404).json({ ok: removed });
 });
 
+/**
+ * The source material a notes run was written FROM, as one string: the
+ * attached documents, workspace/skill context and fetched pages, but NOT
+ * notes mode's own directive (scoring an answer against the instructions that
+ * produced it would reward parroting them). Used only to close over the
+ * `coverage` and `faithfulness` criteria; returns null when nothing was
+ * supplied, and those criteria say so in their descriptions.
+ */
+function sourceMaterialFor(attachments, augmentation, webContext) {
+  const parts = [
+    attachments?.context,
+    augmentation?.extraContext,
+    webContext?.ok ? webContext.extraContext : null,
+  ].filter(Boolean);
+  return parts.length ? parts.join('\n\n') : null;
+}
+
 app.post(
   '/api/chat',
   asyncRoute(async (req, res) => {
@@ -1041,6 +1148,7 @@ app.post(
       if (visionNote) send({ type: 'vision', ...visionNote });
 
       const isCode = validated.mode === 'code';
+      const isNotes = validated.mode === 'notes';
 
       // ---- Pre-council retrieval -------------------------------------
       // Runs ONCE, before the fan-out, and its output rides along as
@@ -1102,6 +1210,11 @@ app.post(
           systemPrompt: buildCodeSystemPrompt(validated.language),
           extraContext: buildCodeContext(validated.language),
         },
+        isNotes && {
+          source: 'notes',
+          systemPrompt: buildNotesSystemPrompt(validated.notesFormat),
+          extraContext: buildNotesContext(validated.notesFormat, validated.notesSubject ?? null),
+        },
         attachments.context && { source: 'attachments', extraContext: attachments.context },
         (augmentation.systemPrompt || augmentation.extraContext) && {
           source: 'workspace',
@@ -1122,6 +1235,18 @@ app.post(
         systemPrompt: context.systemPrompt,
         extraContext: context.extraContext,
         ...(isCode ? { scoring: { mode: 'code', language: validated.language } } : {}),
+        // Notes scoring measures the answer AGAINST the material it was
+        // written from, so the assembled context (minus notes' own directive)
+        // is handed to the criteria factory to close over.
+        ...(isNotes
+          ? {
+              scoring: {
+                mode: 'notes',
+                notesFormat: validated.notesFormat,
+                sourceText: sourceMaterialFor(attachments, augmentation, webContext),
+              },
+            }
+          : {}),
         onEvent: send,
       });
 
@@ -1138,6 +1263,16 @@ app.post(
           // Restated on the wire so no client ever assumes otherwise.
           executed: false,
         };
+      }
+
+      // Structured output derived from the winning answer, attached to the
+      // existing `result` event — the code-mode pattern. See the SSE EVENT
+      // TAXONOMY note above.
+      if (isNotes && result.ok) {
+        result.notes = buildNotesDocument(result.winner.content, {
+          format: validated.notesFormat,
+          subject: validated.notesSubject ?? null,
+        });
       }
 
       send({ type: 'result', result });

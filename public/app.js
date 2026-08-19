@@ -8,6 +8,9 @@ const modeButtons = [...document.querySelectorAll('.mode')];
 const codeModeToggle = document.getElementById('code-mode');
 const codeLanguageSelect = document.getElementById('code-language');
 const codeRow = document.querySelector('.code-controls');
+const notesModeToggle = document.getElementById('notes-mode');
+const notesFormatSelect = document.getElementById('notes-format');
+const notesSubjectInput = document.getElementById('notes-subject');
 
 // MERGE NOTE: two independent attachment systems share this composer and both
 // arrived using the ids `attach` / `file-input` / `attachments`. They are NOT
@@ -50,8 +53,18 @@ function setMode(next) {
   // (feat/code). setMode is the single writer for placeholder/maxLength so
   // they cannot clobber each other; code mode only exists inside Council mode,
   // so its row is hidden (and its flag ignored) while Image mode is selected.
+  // Notes mode is the third mode sharing this composer (feat/notes). It is
+  // mutually exclusive with code mode — the server takes ONE `mode` per
+  // request — so ticking either one unticks the other, and setMode stays the
+  // single writer for placeholder/maxLength/affordances.
   const codeOn = next === 'chat' && codeModeToggle?.checked;
-  input.placeholder = codeOn ? 'Describe the code you need…' : PLACEHOLDERS[next];
+  const notesOn = next === 'chat' && !codeOn && notesModeToggle?.checked;
+  if (notesModeToggle && codeOn) notesModeToggle.checked = false;
+  input.placeholder = codeOn
+    ? 'Describe the code you need…'
+    : notesOn
+      ? 'What notes do you need? Attach the source material first…'
+      : PLACEHOLDERS[next];
   input.maxLength = maxChars[next];
   if (codeRow) codeRow.hidden = next !== 'chat';
   // Attaching an image to look at only makes sense for the council; the image
@@ -60,11 +73,20 @@ function setMode(next) {
   if (attachmentBar && next !== 'chat') attachmentBar.hidden = true;
   if (webToggle && webToggle.dataset.enabled === '1') webToggle.hidden = next !== 'chat';
   if (codeLanguageSelect) codeLanguageSelect.disabled = !codeOn;
+  if (notesFormatSelect) notesFormatSelect.disabled = !notesOn;
+  if (notesSubjectInput) notesSubjectInput.disabled = !notesOn;
 }
 
 // The language picker is meaningless outside code mode, and the server rejects
 // `language` without `mode: "code"` — so it stays in lockstep via setMode.
 codeModeToggle?.addEventListener('change', () => setMode(mode));
+
+// Same lockstep for notes: the server rejects notesFormat/notesSubject without
+// mode: "notes", and ticking notes unticks code.
+notesModeToggle?.addEventListener('change', () => {
+  if (notesModeToggle.checked && codeModeToggle) codeModeToggle.checked = false;
+  setMode(mode);
+});
 
 for (const b of modeButtons) {
   b.addEventListener('click', () => {
@@ -487,6 +509,67 @@ function buildTexDownload(text) {
   return wrap;
 }
 
+/* ------------------------------------------------------------------ notes */
+
+// Where the vendored uninotes style is served from; /api/config confirms it.
+let notesStyleUrl = '/notes/uninotes.sty';
+
+function downloadBlob(content, name, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Notes mode: the server attaches a parsed document to the result (the same
+ * pattern code mode uses). The notes body itself is rendered through the
+ * shared rich-text renderer, so KaTeX handles any maths exactly as it does
+ * everywhere else (public/latex.js) — nothing is reimplemented here.
+ */
+function renderNotesResult(el, notes) {
+  const head = document.createElement('div');
+  head.className = 'notes-head';
+  const title = document.createElement('strong');
+  title.textContent = notes.title || 'Study notes';
+  head.appendChild(title);
+  const meta = document.createElement('span');
+  meta.className = 'notes-meta';
+  const missing = (notes.sections ?? []).filter((sec) => !sec.present).map((sec) => sec.heading);
+  meta.textContent =
+    `${notes.format}${notes.subject ? ` · ${notes.subject}` : ''}` +
+    (missing.length ? ` · missing: ${missing.join(', ')}` : ' · all required sections present') +
+    (notes.lint && !notes.lint.clean ? ` · ${notes.lint.count} dash line(s) to reword` : '');
+  head.appendChild(meta);
+  el.appendChild(head);
+
+  renderRichText(el, notes.body);
+
+  const actions = document.createElement('div');
+  actions.className = 'msg-actions';
+  for (const file of notes.files ?? []) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tex-download';
+    button.textContent = `⬇ ${file.name}`;
+    button.addEventListener('click', () => downloadBlob(file.content, file.name, file.mime));
+    actions.appendChild(button);
+  }
+  const style = document.createElement('a');
+  style.className = 'notes-style-link';
+  style.href = notesStyleUrl;
+  style.download = 'uninotes.sty';
+  style.textContent = '⬇ uninotes.sty';
+  style.title = 'The LaTeX style the .tex loads. This app does not compile PDFs — run pdflatex twice yourself.';
+  actions.appendChild(style);
+  el.appendChild(actions);
+}
+
 /* ------------------------------------------------------------ attachments */
 
 function showDocError(message) {
@@ -770,6 +853,13 @@ async function runChat(message, images = [], uploadIds = []) {
       ...(mode === 'chat' && codeModeToggle?.checked
         ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
         : {}),
+      ...(mode === 'chat' && !codeModeToggle?.checked && notesModeToggle?.checked
+        ? {
+            mode: 'notes',
+            ...(notesFormatSelect?.value ? { notesFormat: notesFormatSelect.value } : {}),
+            ...(notesSubjectInput?.value.trim() ? { notesSubject: notesSubjectInput.value.trim() } : {}),
+          }
+        : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(uploadIds.length > 0 ? { uploadIds } : {}),
       ...(useWeb ? { web: true } : {}),
@@ -858,7 +948,12 @@ async function runChat(message, images = [], uploadIds = []) {
       }
       // Code mode: the server attaches a parsed { prose, blocks } payload to
       // the result, so render files instead of one wall of markdown.
-      if (evt.result.code && window.CouncilCode) {
+      if (evt.result.notes) {
+        const el = addMessage('', 'bot');
+        el.classList.add('notes-result');
+        renderNotesResult(el, evt.result.notes);
+        thread.scrollTop = thread.scrollHeight;
+      } else if (evt.result.code && window.CouncilCode) {
         const el = addMessage('', 'bot');
         el.classList.add('code-result');
         window.CouncilCode.renderCodeResult(el, evt.result.code);
@@ -891,6 +986,17 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
   if (cfg.maxMessageChars) maxChars.chat = cfg.maxMessageChars;
   if (cfg.maxImagePromptChars) maxChars.image = cfg.maxImagePromptChars;
   setMode(mode); // re-apply so the input picks up the server's real cap
+  if (Array.isArray(cfg.notesFormats) && notesFormatSelect) {
+    notesFormatSelect.innerHTML = '';
+    for (const fmt of cfg.notesFormats) {
+      const opt = document.createElement('option');
+      opt.value = fmt.id;
+      opt.textContent = fmt.label;
+      if (fmt.id === cfg.defaultNotesFormat) opt.selected = true;
+      notesFormatSelect.appendChild(opt);
+    }
+  }
+  if (cfg.notesStyleUrl) notesStyleUrl = cfg.notesStyleUrl;
   if (Array.isArray(cfg.codeLanguages) && codeLanguageSelect) {
     window.CouncilCode?.setLanguageCatalog(cfg.codeLanguages);
     for (const lang of cfg.codeLanguages) {
