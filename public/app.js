@@ -228,7 +228,12 @@ function setMode(next) {
 
   // Attachments.
   show(attachButton, cfg.imageAttach);
-  if (attachmentBar && !cfg.imageAttach) attachmentBar.hidden = true;
+  // One-way hiding was a bug: a mode that does not take images hid the bar,
+  // and nothing ever showed it again, so an image staged in chat → image →
+  // chat was invisible while still being attached to the next question. The
+  // bar's visibility is a pure function of the mode and whether anything is
+  // staged, so state it that way. Found by e2e/ui.e2e.js.
+  if (attachmentBar) attachmentBar.hidden = !cfg.imageAttach || staged.length === 0;
   show(docAttachButton, cfg.docAttach);
 }
 
@@ -286,6 +291,16 @@ function setBusy(next) {
   for (const b of modeButtons) b.disabled = next;
   attachButton.disabled = next;
   docAttachButton.disabled = next;
+  // The mode BUTTONS were locked during a run but the checkboxes that decide
+  // what the in-flight request meant were not, so a user could untick "Notes"
+  // while notes were being generated and watch a result arrive that the UI no
+  // longer claimed to have asked for. Found by e2e/ui.e2e.js.
+  for (const box of [codeModeToggle, notesModeToggle, screenCheckbox, webCheckbox]) {
+    if (box) box.disabled = next || (box === screenCheckbox && configFor(mode).screen === 'forced');
+  }
+  // The pickers stay in setMode's hands; re-applying restores exactly the
+  // enabled/disabled state the current mode calls for.
+  if (!next) setMode(mode);
   if (!next) input.focus();
 }
 

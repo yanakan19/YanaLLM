@@ -24,6 +24,47 @@ npm run test:unit # vitest only
 npm run test:watch
 ```
 
+### End-to-end (`npm run test:e2e`)
+
+A Playwright suite that boots the real app against a stub FreeLLMAPI router
+and drives the real front end in a real browser — the first thing that has
+ever executed `public/app.js`. It also exercises the browser web transport
+against a local fixture (a JS-rendered page and an in-page SSRF attempt).
+
+```bash
+npm run test:e2e
+```
+
+It is deliberately **not** part of `npm test`: it needs Chromium, and CI plus
+contributors without a browser must stay green. It lives in `e2e/`, outside
+vitest's default `*.test.js` glob, and has its own `vitest.e2e.config.js`. If
+`playwright-core` or its Chromium build is missing, the suite fails to launch
+rather than pretending to pass — run
+`npx playwright-core install chromium-headless-shell` first.
+
+Three real front-end bugs were found by writing it; each is now a regression
+test, and the fixes carry a comment saying so:
+
+1. **`[hidden]` was inert on most controls.** `app.js` hides things with the
+   `hidden` attribute, but class rules carrying `display` (`.attachments`,
+   `.mode-toggle`, `.composer-row`, `.mode-note`) outrank the UA sheet — so
+   image mode still showed the whole code/notes control row. Two branches had
+   already patched their own element (`.web-toggle[hidden]`,
+   `.drop-overlay[hidden]`) without noticing the general case. Fixed once with
+   `[hidden] { display: none !important; }`.
+2. **A staged image could be attached invisibly.** `setMode` hid the
+   attachment bar on the way into image mode and had no branch that ever
+   showed it again, so an image staged in chat came back invisible — and was
+   still sent with the next question.
+3. **The sub-mode checkboxes stayed live mid-run.** `setBusy` locked the mode
+   buttons and the composer but not Code/Notes/Screen/Web, so they could be
+   changed while the request they described was in flight.
+
+The combination the integrator flagged as most likely to be broken —
+`result.notes` and `result.screening` on one result — turned out to render
+correctly (notes body, then the screening card, then the scoring matrix). It
+is now asserted.
+
 CI runs `npm test` on Node 20 and 22 for every push and pull request
 (`.github/workflows/ci.yml`). Please add tests with behaviour changes —
 `tests/` mirrors `server/`, and the existing files show the patterns:

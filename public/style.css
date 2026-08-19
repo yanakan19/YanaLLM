@@ -11,6 +11,19 @@
 
 * { box-sizing: border-box; }
 
+/* The whole mode system in app.js hides things with the `hidden` ATTRIBUTE,
+ * whose UA default is `display: none` — and any class rule carrying an
+ * explicit `display` beats it, because a class selector outranks the UA
+ * sheet. Several merged branches added exactly such rules (.attachments,
+ * .mode-toggle, .composer-row/.code-controls, .mode-note), so those controls
+ * stayed on screen after setMode had "hidden" them: image mode still showed
+ * the code/notes row, and a staged image stayed visible in a mode that would
+ * never send it. Two branches had already patched their own element one at a
+ * time (.web-toggle[hidden], .drop-overlay[hidden]); this does it once, for
+ * everything, so the next feature cannot reintroduce it.
+ * Found by e2e/ui.e2e.js. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;

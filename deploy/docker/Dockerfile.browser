@@ -1,0 +1,55 @@
+# OPTIONAL image: the app PLUS Chromium, for deployments that want the
+# browser-rendered web transport (server/browserFetch.js).
+#
+# The repo's default Dockerfile deliberately does NOT contain Chromium. Read
+# deploy/docker/BROWSER.md before using this one — the short version is that it
+# roughly triples the image and needs about 4x the RAM the current Fly machine
+# has.
+#
+#   docker build -f deploy/docker/Dockerfile.browser -t yanallm-browser .
+#   docker run -e WEB_BROWSER_ENABLED=true -p 4000:4000 yanallm-browser
+#
+# Chromium's own sandbox is LEFT ON. Under Docker's default seccomp profile
+# Chromium cannot create the user namespace it needs, and the container will
+# fail to launch a browser; the fix is to allow it at the platform level
+# (`--security-opt seccomp=unconfined`, or a Chromium-aware seccomp profile),
+# NOT to pass --no-sandbox. See BROWSER.md.
+
+FROM node:20-slim
+
+ENV NODE_ENV=production
+# Browsers land here rather than in ~/.cache, so the unprivileged `node` user
+# can read them and the layer is shared across builds.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+# optionalDependencies are installed by default; playwright-core comes with
+# them. If the install fails on this platform, npm skips it and the app still
+# runs — just without the browser transport.
+RUN npm ci --omit=dev && npm cache clean --force
+
+# Only the headless shell (~320MB) rather than full Chromium (~600MB): this
+# process never opens a headed browser. --with-deps pulls the system libraries
+# (libnss3, libdrm, libxkbcommon, fonts, …) that a bare node:20-slim lacks.
+RUN node node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell \
+  && chmod -R a+rX /ms-playwright \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY server ./server
+COPY public ./public
+COPY scripts ./scripts
+
+USER node
+
+ENV PORT=4000
+# Still OFF by default even in this image: building Chromium in is a
+# deployment decision, turning it on is a second, separate one.
+ENV WEB_BROWSER_ENABLED=false
+EXPOSE 4000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||4000)+'/api/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["node", "server/index.js"]
