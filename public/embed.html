@@ -1,0 +1,904 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="referrer" content="strict-origin-when-cross-origin" />
+<title>YanaLLM Council — embed</title>
+<!--
+  ===========================================================================
+  YanaLLM Council — standalone embed page
+  ===========================================================================
+
+  ONE FILE. No build step, no npm import, no CDN, no <script src>, no
+  @import. Everything the page needs is between these tags, on purpose: the
+  deployment this talks to may sit behind an egress policy, and a page that
+  silently degrades because jsdelivr is unreachable is worse than one that
+  never depended on it.
+
+  WHAT IT TALKS TO
+  ----------------
+  This page calls the YanaLLM **server's** API — /api/config and /api/chat.
+  It never sees, holds, or asks for a FreeLLMAPI router key. The router key
+  lives in the server's environment and only the server ever sends it
+  upstream. If you ever find yourself wanting to put a key in this file, the
+  answer is no: anything in here is readable by anyone who opens the page.
+
+  THREE WAYS TO USE IT
+  --------------------
+  (a) Served by the app itself — https://your-app/embed.html
+      Same-origin. Works with zero configuration and zero CORS.
+  (b) Hosted on another origin — your site, a static bucket, an intranet page
+      Set the backend field (or ?api=https://your-app) AND add that origin to
+      the server's CORS_ALLOWED_ORIGINS.
+  (c) Saved to disk and opened as file://
+      The browser sends `Origin: null`. Requires the server operator to have
+      explicitly set CORS_ALLOW_NULL_ORIGIN=true, which allows EVERY opaque
+      origin, not just yours. Off by default, and rightly so — see README.
+
+  SCOPE
+  -----
+  Deliberately the council path only: ask, watch the panel answer, read the
+  winner and the scoring matrix, plus the screening and web toggles when the
+  server offers them. Image generation, code mode, notes mode, vision and
+  file uploads are NOT here — they need Prism, KaTeX, a multipart upload
+  endpoint and several thousand lines of renderer, none of which survives the
+  "one self-contained file" constraint. Use the full app at / for those.
+  ===========================================================================
+-->
+<style>
+/* ---------------------------------------------------------------------------
+   Design tokens — copied verbatim from public/style.css's :root block so this
+   page reads as the same product. Same NAMES and same VALUES; if the app's
+   theme moves, move these with it. Components below never name a colour.
+   --------------------------------------------------------------------------- */
+:root {
+  color-scheme: dark;
+
+  --bg: #0b0b0f;
+  --bg-tint: #14090c;
+  --surface: #141419;
+  --surface-2: #1c1c23;
+  --surface-3: #24242d;
+  --overlay: #17171d;
+  --border: #2b2b35;
+  --border-strong: #3d3d4a;
+
+  --text: #f2f2f7;
+  --muted: #b2b2c0;
+  --ink: #0b0b0f;
+
+  --accent-deep: #8c0a1e;
+  --accent: #ff3b52;
+  --accent-hot: #ff8a95;
+  --accent-text: #ff8a95;
+  --accent-soft: rgba(255, 59, 82, 0.14);
+  --accent-line: rgba(255, 59, 82, 0.34);
+
+  --glow: 0 0 18px rgba(255, 59, 82, 0.38);
+  --glow-soft: 0 0 10px rgba(255, 59, 82, 0.22);
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.4);
+
+  --ok: #3ddc97;
+  --ok-line: rgba(61, 220, 151, 0.45);
+  --warn: #ffb454;
+  --warn-line: rgba(255, 180, 84, 0.45);
+  --error: #ff8a95;
+  --error-line: rgba(255, 59, 82, 0.5);
+  --error-bg: rgba(255, 59, 82, 0.1);
+
+  --grad-accent: linear-gradient(100deg, var(--accent-deep), var(--accent) 45%, var(--accent-hot) 70%, var(--accent) 100%);
+  --grad-sweep: linear-gradient(
+    100deg,
+    transparent 0%,
+    var(--accent-soft) 35%,
+    var(--accent-line) 50%,
+    var(--accent-soft) 65%,
+    transparent 100%
+  );
+
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-pill: 999px;
+  --speed: 180ms;
+}
+
+/* Light mode: same token names, different values. No component rule below
+   knows which theme is active — exactly as in the app's stylesheet. */
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --bg-tint: #fff5f6;
+    --surface: #f4f4f7;
+    --surface-2: #e9e9ef;
+    --surface-3: #dedee6;
+    --overlay: #ffffff;
+    --border: #d9d9e2;
+    --border-strong: #b9b9c6;
+
+    --text: #16161c;
+    --muted: #55555f;
+    --ink: #ffffff;
+
+    --accent-deep: #7d0a1c;
+    --accent: #c1102b;
+    --accent-hot: #e01b38;
+    --accent-text: #a60d24;
+    --accent-soft: rgba(193, 16, 43, 0.1);
+    --accent-line: rgba(193, 16, 43, 0.28);
+
+    --glow: none;
+    --glow-soft: none;
+    --shadow: 0 10px 30px rgba(20, 20, 30, 0.12);
+    --shadow-sm: 0 2px 8px rgba(20, 20, 30, 0.1);
+
+    --ok: #12855a;
+    --ok-line: rgba(18, 133, 90, 0.4);
+    --warn: #8a5a06;
+    --warn-line: rgba(138, 90, 6, 0.4);
+    --error: #a60d24;
+    --error-line: rgba(193, 16, 43, 0.4);
+    --error-bg: rgba(193, 16, 43, 0.08);
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 0;
+  font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  /* The "dynamic" element: a warm accent cast under the page, from the app. */
+  background-image:
+    radial-gradient(1100px 520px at 12% -10%, var(--bg-tint), transparent 60%),
+    radial-gradient(900px 460px at 105% 8%, var(--accent-soft), transparent 55%);
+  background-attachment: fixed;
+  min-height: 100vh;
+}
+
+.wrap { max-width: 820px; margin: 0 auto; padding: 20px 16px 40px; }
+
+/* ---- header ------------------------------------------------------------ */
+header { margin-bottom: 14px; }
+h1 {
+  margin: 0 0 2px;
+  font-size: 21px;
+  letter-spacing: -0.01em;
+  background: var(--grad-accent);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.tagline { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+
+.backend {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  box-shadow: var(--shadow-sm);
+}
+.backend label { font-size: 12px; color: var(--muted); flex: 0 0 auto; }
+input[type="url"], input[type="text"], textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+#api-base { flex: 1 1 260px; min-width: 0; }
+input:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  color: var(--text);
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  padding: 8px 14px;
+  transition: transform var(--speed) ease, box-shadow var(--speed) ease;
+}
+button:hover:not(:disabled) { box-shadow: var(--glow-soft); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.primary {
+  background: var(--grad-accent);
+  color: var(--ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+button.primary:hover:not(:disabled) { box-shadow: var(--glow); }
+
+.status-line {
+  display: flex; align-items: center; gap: 8px;
+  margin: 10px 2px 0; font-size: 12.5px; color: var(--muted);
+}
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
+.dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok-line); }
+.dot.bad { background: var(--accent); box-shadow: var(--glow-soft); }
+
+/* ---- toggles ----------------------------------------------------------- */
+.toggles { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 2px; }
+.toggle {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 12.5px; color: var(--muted);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-pill); padding: 6px 12px;
+  cursor: pointer;
+}
+.toggle input { accent-color: var(--accent); margin: 0; }
+.toggle[hidden] { display: none; }
+
+/* ---- thread ------------------------------------------------------------ */
+.thread {
+  margin: 14px 0;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.msg {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.msg.user {
+  align-self: flex-end;
+  max-width: 85%;
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.msg.bot { align-self: stretch; }
+.msg.note {
+  background: transparent; border-style: dashed; color: var(--muted);
+  font-size: 13px; box-shadow: none;
+}
+.msg.error {
+  background: var(--error-bg);
+  border-color: var(--error-line);
+  color: var(--text);
+}
+.msg.error strong { color: var(--accent-text); }
+.msg p { margin: 0 0 8px; }
+.msg p:last-child { margin-bottom: 0; }
+.msg pre {
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 10px; overflow-x: auto;
+  font-size: 13px; margin: 0 0 8px;
+}
+.msg code { background: var(--surface-2); border-radius: 4px; padding: 1px 5px; font-size: 0.92em; }
+.msg pre code { background: none; padding: 0; }
+
+/* ---- splash + agent chips (the product's signature) -------------------- */
+.splash {
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  background: var(--surface);
+  position: relative;
+  overflow: hidden;
+}
+.splash::after {
+  /* The sweep. Purely decorative, and the first thing reduced-motion drops. */
+  content: '';
+  position: absolute; inset: 0;
+  background: var(--grad-sweep);
+  background-size: 250% 100%;
+  animation: sweep 2.4s linear infinite;
+  pointer-events: none;
+}
+@keyframes sweep { from { background-position: 200% 0; } to { background-position: -50% 0; } }
+.splash-head { display: flex; align-items: center; gap: 10px; position: relative; z-index: 1; }
+.spinner {
+  width: 15px; height: 15px; flex: 0 0 auto;
+  border: 2px solid var(--accent-line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.splash .txt { font-size: 14px; }
+.agent-chips {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  margin-top: 10px; position: relative; z-index: 1;
+}
+.agent-chip {
+  font-size: 11.5px; padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+  animation: pop var(--speed) ease-out;
+}
+.agent-chip.ok { border-color: var(--ok-line); color: var(--ok); }
+.agent-chip.fail { border-color: var(--error-line); color: var(--error); }
+@keyframes pop { from { transform: scale(0.8); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* ---- ranking matrix ---------------------------------------------------- */
+details.ranking {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 10px 12px;
+}
+details.ranking summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+details.ranking[open] summary { margin-bottom: 8px; color: var(--text); }
+.table-scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+th, td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+tr.winner td { background: var(--accent-soft); font-weight: 600; }
+
+/* ---- composer ---------------------------------------------------------- */
+form.composer { display: flex; gap: 8px; align-items: flex-end; margin-top: 8px; }
+form.composer textarea { flex: 1; resize: vertical; min-height: 52px; }
+
+footer { margin-top: 22px; color: var(--muted); font-size: 12px; }
+footer a { color: var(--accent-text); }
+
+/* Motion is decoration here, never information: every animated element also
+   says what it means in text, so switching them all off loses nothing. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  .splash::after { display: none; }
+  .spinner { border-top-color: var(--accent); }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>YanaLLM Council</h1>
+    <p class="tagline">One question, a panel of models, ranked anonymously. This page talks to your deployed YanaLLM server — it never holds a router key.</p>
+
+    <div class="backend">
+      <label for="api-base">Backend</label>
+      <input id="api-base" type="url" spellcheck="false" autocomplete="off"
+             placeholder="https://yanny-chatbot.fly.dev" />
+      <button id="api-save" type="button">Connect</button>
+    </div>
+    <p class="status-line"><span class="dot" id="dot"></span><span id="status">Checking…</span></p>
+
+    <div class="toggles">
+      <label class="toggle" id="screen-toggle" hidden><input type="checkbox" id="screen" /> Screen the answer</label>
+      <label class="toggle" id="web-toggle" hidden><input type="checkbox" id="web" /> Use the web</label>
+    </div>
+  </header>
+
+  <main class="thread" id="thread" aria-live="polite"></main>
+
+  <form class="composer" id="composer">
+    <textarea id="input" rows="2" placeholder="Ask the council…" maxlength="4000"></textarea>
+    <button class="primary" type="submit" id="send">Ask</button>
+  </form>
+
+  <footer>
+    Answers are ranked by a heuristic scoring matrix, not by a human. Open the matrix to see how the winner was chosen.
+  </footer>
+</div>
+
+<script>
+'use strict';
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const thread = $('thread');
+  const baseInput = $('api-base');
+  const statusEl = $('status');
+  const dot = $('dot');
+  const sendBtn = $('send');
+
+  const STORAGE_KEY = 'yanallm.embed.base';
+
+  // ------------------------------------------------------------------
+  // Backend origin
+  // ------------------------------------------------------------------
+  //
+  // The page must be able to point at a deployed backend, and that pointer is
+  // attacker-reachable (it lands in localStorage, and ?api= is in a URL anyone
+  // can send you). So it is validated as an ORIGIN and nothing else:
+  //
+  //   * https anywhere, or http on loopback only — an http origin on the open
+  //     internet would send the question, and the answer, in clear text.
+  //   * no credentials in the URL (https://user:pass@host is refused).
+  //   * PATH, QUERY AND HASH ARE DISCARDED. Only `${origin}/api/...` is ever
+  //     fetched. This is the load-bearing rule: it is what stops this page
+  //     from being turned into a generic request proxy — you cannot point it
+  //     at `https://host/anything`, only at a YanaLLM server's /api routes.
+  //
+  // Note there is nothing to steal by pointing it elsewhere: the page holds no
+  // key and sends no credentials (fetch defaults to omitting them cross-origin
+  // and the server never sets Access-Control-Allow-Credentials). The rule is
+  // here so the page cannot be *used* as a tool, not to protect a secret.
+
+  function normalizeBase(value) {
+    const raw = String(value ?? '').trim();
+    if (!raw) return { ok: false, error: 'Enter the URL of your YanaLLM server, e.g. https://yanny-chatbot.fly.dev' };
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      return { ok: false, error: `“${raw}” is not a URL. Include the scheme, e.g. https://your-app.fly.dev` };
+    }
+    if (url.username || url.password) {
+      return { ok: false, error: 'Remove the user:password@ part — this page never sends credentials.' };
+    }
+    const host = url.hostname;
+    const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+    if (url.protocol === 'https:') return { ok: true, base: url.origin };
+    if (url.protocol === 'http:' && loopback) return { ok: true, base: url.origin };
+    if (url.protocol === 'http:') {
+      return { ok: false, error: 'Plain http is only allowed for localhost. Use https for a deployed server.' };
+    }
+    return { ok: false, error: `Unsupported scheme “${url.protocol}”. Use https (or http on localhost).` };
+  }
+
+  function storedBase() {
+    try { return localStorage.getItem(STORAGE_KEY); } catch { return null; }
+  }
+  function storeBase(base) {
+    // file:// origins are opaque in some browsers and localStorage throws.
+    // Losing persistence is a papercut; throwing here would break the page.
+    try { localStorage.setItem(STORAGE_KEY, base); } catch { /* in-memory only */ }
+  }
+
+  /**
+   * Resolve the starting backend, most explicit first:
+   *   1. ?api=https://…      — how you link someone at a specific deployment
+   *   2. a previously saved value
+   *   3. this page's own origin, when it was served over http(s) (case (a):
+   *      the app serves /embed.html, so same-origin is right and no CORS is
+   *      involved at all)
+   *   4. nothing — a file:// page with no history has to be told.
+   */
+  function initialBase() {
+    let fromQuery = null;
+    try { fromQuery = new URL(location.href).searchParams.get('api'); } catch { /* file:// oddities */ }
+    for (const candidate of [fromQuery, storedBase()]) {
+      if (!candidate) continue;
+      const r = normalizeBase(candidate);
+      if (r.ok) return r.base;
+    }
+    if (location.protocol === 'https:' || location.protocol === 'http:') {
+      const r = normalizeBase(location.origin);
+      if (r.ok) return r.base;
+    }
+    return '';
+  }
+
+  let API_BASE = initialBase();
+  baseInput.value = API_BASE;
+
+  const api = (path) => API_BASE + path;
+
+  // ------------------------------------------------------------------
+  // Rendering
+  // ------------------------------------------------------------------
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function addMessage(text, kind) {
+    const node = el('div', 'msg ' + kind);
+    renderMarkdownish(node, text);
+    thread.appendChild(node);
+    node.scrollIntoView({ block: 'nearest' });
+    return node;
+  }
+
+  function addNote(text) {
+    const node = el('div', 'msg note', text);
+    thread.appendChild(node);
+    return node;
+  }
+
+  /**
+   * A deliberately small markdown subset: fenced code blocks, inline code, and
+   * paragraphs. Everything is inserted as TEXT — no innerHTML anywhere in this
+   * function — so a model that answers with `<img onerror=…>` renders as the
+   * characters it typed. The full app has a real renderer; this page trades
+   * headings and tables for the guarantee that nothing here can inject.
+   */
+  function renderMarkdownish(node, text) {
+    node.textContent = '';
+    const parts = String(text ?? '').split(/```/);
+    parts.forEach((part, i) => {
+      if (i % 2 === 1) {
+        const pre = el('pre');
+        // Drop a leading language tag line, the way the app's renderer does.
+        pre.appendChild(el('code', null, part.replace(/^[a-zA-Z0-9_+-]*\n/, '')));
+        node.appendChild(pre);
+        return;
+      }
+      for (const para of part.split(/\n{2,}/)) {
+        if (!para.trim()) continue;
+        const p = el('p');
+        // Inline `code` spans, split on the backticks and alternate.
+        para.split('`').forEach((chunk, j) => {
+          if (!chunk) return;
+          if (j % 2 === 1) p.appendChild(el('code', null, chunk));
+          else p.appendChild(document.createTextNode(chunk));
+        });
+        node.appendChild(p);
+      }
+    });
+    if (!node.childNodes.length) node.appendChild(el('p', null, String(text ?? '')));
+  }
+
+  function addSplash() {
+    const box = el('div', 'splash');
+    const head = el('div', 'splash-head');
+    head.appendChild(el('div', 'spinner'));
+    head.appendChild(el('span', 'txt', 'Waking the council…'));
+    box.appendChild(head);
+    thread.appendChild(box);
+    box.scrollIntoView({ block: 'nearest' });
+    return {
+      node: box,
+      say(message) { box.querySelector('.txt').textContent = message; },
+      stop() { const s = box.querySelector('.spinner'); if (s) s.remove(); box.classList.add('done'); },
+      chip(agentNumber, ok) {
+        let row = box.querySelector('.agent-chips');
+        if (!row) { row = el('div', 'agent-chips'); box.appendChild(row); }
+        row.appendChild(el('span', 'agent-chip ' + (ok ? 'ok' : 'fail'), `Agent ${agentNumber} ${ok ? '✓' : '✗'}`));
+      },
+      remove() { box.remove(); },
+    };
+  }
+
+  /** The scoring matrix, same columns and the same winner highlight as the app. */
+  function addRanking(result) {
+    const details = el('details', 'ranking');
+    details.appendChild(
+      el('summary', null,
+        `Scoring matrix — ${result.respondedCount}/${result.agentCount} agents responded, ranked anonymously`),
+    );
+    const scroll = el('div', 'table-scroll');
+    const table = el('table');
+    const critKeys = (result.criteria || []).map((c) => c.key);
+
+    const thead = el('thead');
+    const hr = el('tr');
+    hr.appendChild(el('th', null, 'Rank'));
+    hr.appendChild(el('th', null, 'Agent'));
+    for (const c of result.criteria || []) {
+      const th = el('th', null, c.key);
+      if (c.describe) th.title = c.describe;
+      hr.appendChild(th);
+    }
+    hr.appendChild(el('th', null, 'Total'));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = el('tbody');
+    for (const m of result.matrix || []) {
+      const tr = el('tr', m.rank === 1 ? 'winner' : '');
+      tr.appendChild(el('td', null, `#${m.rank}`));
+      tr.appendChild(el('td', null, `Agent ${m.agentNumber}`));
+      for (const k of critKeys) tr.appendChild(el('td', null, String(m.criteriaScores?.[k] ?? '–')));
+      const total = el('td');
+      total.appendChild(el('strong', null, String(m.totalScore)));
+      tr.appendChild(total);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    details.appendChild(scroll);
+    thread.appendChild(details);
+    details.scrollIntoView({ block: 'nearest' });
+  }
+
+  function addScreening(screening) {
+    const d = el('details', 'ranking');
+    d.appendChild(el('summary', null,
+      `Screening — ${screening.humanConfidencePct}% human-written confidence (${screening.band})`));
+    d.appendChild(el('p', null,
+      'Heuristic only. It does not detect authorship and does not predict what any third-party detector will say.'));
+    thread.appendChild(d);
+  }
+
+  function addSources(evt) {
+    const list = (evt.sources || []).filter((s) => s && s.url);
+    if (!list.length) return;
+    const d = el('details', 'ranking');
+    d.appendChild(el('summary', null, `Sources read (${list.length})`));
+    for (const s of list) {
+      const p = el('p');
+      const a = el('a', null, s.title || s.url);
+      a.href = s.url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      p.appendChild(a);
+      d.appendChild(p);
+    }
+    thread.appendChild(d);
+  }
+
+  // ------------------------------------------------------------------
+  // Error reporting
+  // ------------------------------------------------------------------
+  //
+  // A cross-origin fetch that the browser blocks and a backend that is simply
+  // down BOTH surface as the same thing in JS: a TypeError with no status, no
+  // headers and no body. Reporting "request failed" for both is the single
+  // most expensive thing this page could do to whoever deploys it — the fixes
+  // are completely different (edit CORS_ALLOWED_ORIGINS vs. start the server)
+  // and there is nothing on screen to tell them apart.
+  //
+  // So we distinguish them: re-issue the probe with mode:'no-cors'. That is an
+  // opaque request the browser will send regardless of CORS policy, and it
+  // resolves iff something answered on the wire. Reachable-but-rejected is
+  // therefore a CORS problem, and unreachable is a connectivity problem.
+
+  async function classifyFailure(err) {
+    if (!API_BASE) return { kind: 'no-base', detail: 'No backend is set.' };
+    try {
+      await fetch(api('/api/live'), { mode: 'no-cors', cache: 'no-store' });
+      return { kind: 'cors', detail: String(err && err.message || err) };
+    } catch {
+      return { kind: 'unreachable', detail: String(err && err.message || err) };
+    }
+  }
+
+  function reportFailure(info) {
+    const box = el('div', 'msg error');
+    if (info.kind === 'cors') {
+      box.appendChild(el('strong', null, 'Blocked by the browser (CORS), not by the server being down.'));
+      box.appendChild(el('p', null,
+        `${API_BASE} answered, but it did not send an Access-Control-Allow-Origin header for this page's origin ` +
+        `(${pageOrigin()}). The server operator has to allow it explicitly.`));
+      if (pageOrigin() === 'null') {
+        box.appendChild(el('p', null,
+          'This page was opened from a file:// URL, so the browser sends the opaque origin "null". ' +
+          'That needs CORS_ALLOW_NULL_ORIGIN=true on the server — which allows every opaque origin, ' +
+          'not just this file. Hosting the page on a real origin and adding it to CORS_ALLOWED_ORIGINS is the safer fix.'));
+      } else {
+        box.appendChild(el('p', null,
+          `Add it to the server's allowlist:  CORS_ALLOWED_ORIGINS=${pageOrigin()}`));
+      }
+    } else if (info.kind === 'unreachable') {
+      box.appendChild(el('strong', null, 'Could not reach the backend.'));
+      box.appendChild(el('p', null,
+        `Nothing answered at ${API_BASE}. Check the URL, that the server is running, and that you are online. ` +
+        `(${info.detail})`));
+    } else {
+      box.appendChild(el('strong', null, 'No backend configured.'));
+      box.appendChild(el('p', null, 'Enter your YanaLLM server URL in the Backend field above.'));
+    }
+    thread.appendChild(box);
+    box.scrollIntoView({ block: 'nearest' });
+  }
+
+  function pageOrigin() {
+    return location.protocol === 'file:' ? 'null' : location.origin;
+  }
+
+  /** Turn a non-2xx response into the most specific sentence we can manage. */
+  async function describeHttpError(res) {
+    let body = {};
+    try { body = await res.json(); } catch { /* not JSON */ }
+    if (res.status === 429) {
+      const retry = res.headers.get('Retry-After');
+      return retry
+        ? `Too many council runs — try again in ${retry}s.`
+        : (body.message || 'Too many council runs — try again shortly.');
+    }
+    if (res.status === 503) {
+      if (body.error === 'not_configured') {
+        return 'The server is up but has no router configured (FREELLMAPI_BASE_URL / FREELLMAPI_API_KEY). ' +
+               'Nothing to fix on this page — the operator has to set those.';
+      }
+      if (body.error === 'no_agents_configured') {
+        return 'The server has no council models listed (server/config/agents.json is empty).';
+      }
+      return body.message || 'The server is not ready to answer right now (503).';
+    }
+    if (res.status === 404) {
+      return `No YanaLLM API at ${API_BASE} — the URL points at something else, or at the wrong path. ` +
+             'Use the server\'s origin, e.g. https://yanny-chatbot.fly.dev';
+    }
+    return body.message || `Something went wrong (HTTP ${res.status}).`;
+  }
+
+  // ------------------------------------------------------------------
+  // Connect: /api/config decides what the composer offers
+  // ------------------------------------------------------------------
+  let ready = false;
+  let maxChars = 4000;
+
+  function setStatus(text, state) {
+    statusEl.textContent = text;
+    dot.className = 'dot' + (state ? ' ' + state : '');
+  }
+
+  async function connect() {
+    thread.textContent = '';
+    ready = false;
+    sendBtn.disabled = true;
+    $('screen-toggle').hidden = true;
+    $('web-toggle').hidden = true;
+
+    const check = normalizeBase(baseInput.value);
+    if (!check.ok) {
+      setStatus(check.error, 'bad');
+      return;
+    }
+    API_BASE = check.base;
+    baseInput.value = API_BASE;   // show the normalized origin back
+    storeBase(API_BASE);
+
+    setStatus(`Connecting to ${API_BASE}…`);
+    let res;
+    try {
+      res = await fetch(api('/api/config'), { headers: { Accept: 'application/json' } });
+    } catch (err) {
+      const info = await classifyFailure(err);
+      setStatus(info.kind === 'cors' ? 'Blocked by CORS' : 'Backend unreachable', 'bad');
+      reportFailure(info);
+      return;
+    }
+    if (!res.ok) {
+      setStatus(`Backend returned HTTP ${res.status}`, 'bad');
+      addMessage(await describeHttpError(res), 'error');
+      return;
+    }
+
+    const cfg = await res.json().catch(() => ({}));
+    if (cfg.maxMessageChars) { maxChars = cfg.maxMessageChars; $('input').maxLength = maxChars; }
+    if (cfg.screening && cfg.screening.enabled) $('screen-toggle').hidden = false;
+    if (cfg.webEnabled) $('web-toggle').hidden = false;
+
+    if (!cfg.configured) {
+      setStatus('Connected, but the router is not configured', 'bad');
+      addMessage('The server is reachable but FREELLMAPI_BASE_URL / FREELLMAPI_API_KEY are not set on it, ' +
+                 'so a question would fail. That is an operator fix, not something this page can do.', 'error');
+      return;
+    }
+
+    ready = true;
+    sendBtn.disabled = false;
+    setStatus(`Connected — ${cfg.agentCount} agents ready at ${API_BASE}`, 'ok');
+    addNote(`Council of ${cfg.agentCount} agents is ready. Ask anything.`);
+  }
+
+  $('api-save').addEventListener('click', () => { connect(); });
+  baseInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); connect(); }
+  });
+
+  // ------------------------------------------------------------------
+  // Ask
+  // ------------------------------------------------------------------
+  let inFlight = false;
+
+  $('composer').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (inFlight || !ready) return;
+    const input = $('input');
+    const message = input.value.trim();
+    if (!message) return;
+    if (message.length > maxChars) {
+      addMessage(`That question is ${message.length} characters; this server accepts ${maxChars}.`, 'error');
+      return;
+    }
+
+    inFlight = true;
+    sendBtn.disabled = true;
+    input.value = '';
+    addMessage(message, 'user');
+    const splash = addSplash();
+
+    const payload = { message };
+    if ($('screen').checked && !$('screen-toggle').hidden) payload.screen = true;
+    if ($('web').checked && !$('web-toggle').hidden) payload.web = true;
+
+    let res;
+    try {
+      res = await fetch(api('/api/chat'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      splash.remove();
+      reportFailure(await classifyFailure(err));
+      inFlight = false; sendBtn.disabled = false;
+      return;
+    }
+
+    if (!res.ok || !res.body) {
+      splash.remove();
+      addMessage(await describeHttpError(res), 'error');
+      inFlight = false; sendBtn.disabled = false;
+      return;
+    }
+
+    // SSE over fetch: the same framing the app's own reader uses — events are
+    // separated by a blank line and each carries one `data:` JSON payload.
+    let pendingSources = null;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop();
+        for (const raw of frames) {
+          const line = raw.trim();
+          if (!line.startsWith('data:')) continue;
+          let evt;
+          try { evt = JSON.parse(line.slice(5).trim()); } catch { continue; }
+          handle(evt);
+        }
+      }
+    } catch (err) {
+      splash.stop();
+      splash.say('The connection dropped mid-run.');
+      addMessage(`The stream ended early: ${String(err && err.message || err)}`, 'error');
+    }
+
+    inFlight = false;
+    sendBtn.disabled = false;
+
+    function handle(evt) {
+      if (evt.type === 'status') {
+        splash.say(evt.message);
+      } else if (evt.type === 'agent') {
+        splash.chip(evt.agentNumber, evt.ok);
+      } else if (evt.type === 'sources') {
+        pendingSources = evt;
+      } else if (evt.type === 'result') {
+        splash.remove();
+        if (!evt.result || !evt.result.ok) {
+          addMessage(`The council failed: ${(evt.result && evt.result.error) || 'unknown error'}`, 'error');
+          return;
+        }
+        addMessage(evt.result.winner.content, 'bot');
+        if (pendingSources) addSources(pendingSources);
+        if (evt.result.screening) addScreening(evt.result.screening);
+        addRanking(evt.result);
+      } else if (evt.type === 'error') {
+        splash.stop();
+        splash.say(`Error: ${evt.message}`);
+      }
+      // Other event types (attachments, vision, workspace, rewrite-source)
+      // belong to features this page deliberately does not offer, so they
+      // cannot arrive here. Ignored rather than guessed at.
+    }
+  });
+
+  // Boot. A file:// page with no saved backend has nothing to connect to yet,
+  // and says exactly that instead of failing a fetch against "undefined".
+  if (API_BASE) {
+    connect();
+  } else {
+    setStatus('Enter the URL of your YanaLLM server to begin.', 'bad');
+    sendBtn.disabled = true;
+  }
+
+  // Test seam: lets the e2e suite assert on the validator directly rather than
+  // by typing 20 bad URLs into the field.
+  window.YanaEmbed = { normalizeBase, get base() { return API_BASE; } };
+})();
+</script>
+</body>
+</html>
