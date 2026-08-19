@@ -4,7 +4,7 @@
 # A deployment that wants it builds deploy/docker/Dockerfile.browser instead,
 # after reading deploy/docker/BROWSER.md: roughly +450MB of image, and 2GB of
 # RAM wanted against the 512MB machine deploy/fly/app.fly.toml describes.
-FROM node:20-slim
+FROM node:22-slim
 
 ENV NODE_ENV=production
 WORKDIR /app

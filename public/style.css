@@ -1392,3 +1392,185 @@ pre[class*="language-"] { background: transparent; }
   .splash .spinner { opacity: 1; transform: none; }
   .mode.active { background-position: 0 0; }
 }
+
+/* ===========================================================================
+   conversation sidebar (feat/memory)
+
+   The sidebar WRAPS the pre-existing .app column rather than living inside it:
+   .app keeps its own `height: 100dvh` flex layout exactly as it was, which is
+   the layout that was only recently made to work on a phone. Here .app just
+   becomes the flexible second column. Below 860px the sidebar leaves the flow
+   entirely and becomes an off-canvas drawer, so the phone layout is byte-for-
+   byte the old one plus a ☰ button.
+   =========================================================================== */
+
+.shell {
+  display: flex;
+  align-items: stretch;
+  height: 100dvh;
+  min-height: 0;
+}
+.shell > .app { flex: 1 1 auto; min-width: 0; }
+
+.sidebar {
+  flex: 0 0 260px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 12px 10px;
+  gap: 10px;
+}
+
+.sidebar-head { display: flex; }
+.conv-new {
+  flex: 1;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.conv-new:hover { border-color: var(--accent); color: var(--accent-text); }
+
+.conv-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.conv-empty { color: var(--muted); font-size: 0.8rem; padding: 8px 6px; line-height: 1.4; }
+
+.conv-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+  padding: 2px;
+}
+.conv-item:hover { background: var(--surface-2); }
+.conv-item.active { background: var(--surface-3); box-shadow: inset 2px 0 0 var(--accent); }
+
+.conv-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-start;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 6px 6px;
+  cursor: pointer;
+}
+.conv-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.86rem;
+}
+.conv-meta { color: var(--muted); font-size: 0.7rem; }
+
+.conv-actions { display: flex; gap: 0; opacity: 0; }
+.conv-item:hover .conv-actions,
+.conv-item:focus-within .conv-actions { opacity: 1; }
+.conv-action {
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.8rem;
+  padding: 4px 3px;
+  line-height: 1;
+}
+.conv-action:hover { color: var(--accent-text); }
+
+.sidebar-foot { border-top: 1px solid var(--border); padding-top: 8px; position: relative; }
+.account { display: flex; align-items: center; gap: 8px; }
+.account-avatar { font-size: 1.1rem; }
+.account-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.account-name { font-size: 0.82rem; font-weight: 600; }
+.account-note { font-size: 0.68rem; color: var(--muted); line-height: 1.3; }
+
+.account-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 4px;
+  right: 4px;
+  background: var(--overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  gap: 2px;
+  z-index: 30;
+}
+.account-menu button {
+  background: none;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.84rem;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.account-menu button:hover { background: var(--surface-2); color: var(--accent-text); }
+
+/* Wide screens: the sidebar is a permanent column, so the toggle is pointless. */
+.sidebar-toggle { display: none; }
+.sidebar-scrim { display: none; }
+
+.usage-dialog { width: min(520px, calc(100vw - 32px)); }
+.usage-body { padding: 14px 16px 18px; display: grid; gap: 10px; }
+.usage-note { color: var(--muted); font-size: 0.78rem; line-height: 1.5; margin: 0; }
+.usage-body h3 { font-size: 0.82rem; margin: 6px 0 0; }
+.usage-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.usage-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 4px 8px 4px 0;
+}
+.usage-table td { text-align: right; padding: 4px 0; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 860px) {
+  /* Off-canvas: the sidebar leaves the flow entirely, so .app is exactly the
+     full-width 100dvh column it was before this feature. */
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(280px, 84vw);
+    transform: translateX(-102%);
+    transition: transform 0.18s ease;
+    z-index: 40;
+  }
+  .sidebar.open { transform: none; }
+  .sidebar-toggle { display: inline-flex; }
+  .sidebar-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 35;
+  }
+  .sidebar-scrim[hidden] { display: none; }
+}

@@ -34,8 +34,38 @@
 <script defer src="/vendor/katex/katex.min.js"></script>
 </head>
 <body>
+  <!-- SEAM (feat/memory): the conversation sidebar wraps the existing .app
+       column rather than living inside it, so .app keeps the 100dvh flex
+       layout that was only recently made to work on a phone. Below 860px the
+       sidebar becomes an off-canvas drawer behind the ☰ button. -->
+  <div class="shell">
+    <aside id="sidebar" class="sidebar" aria-label="Conversations">
+      <div class="sidebar-head">
+        <button type="button" id="conv-new" class="conv-new">＋ New chat</button>
+      </div>
+      <ul id="conv-list" class="conv-list"></ul>
+      <div class="sidebar-foot">
+        <div class="account">
+          <span class="account-avatar" aria-hidden="true">🧑</span>
+          <span class="account-text">
+            <span class="account-name">You</span>
+            <span id="sidebar-storage-note" class="account-note"></span>
+          </span>
+          <button type="button" id="account-menu-button" class="icon-button" aria-haspopup="menu"
+                  aria-expanded="false" aria-controls="account-menu" title="More" aria-label="More">⋯</button>
+        </div>
+        <div id="account-menu" class="account-menu" role="menu" hidden>
+          <button type="button" id="account-settings" role="menuitem">⚙ Settings</button>
+          <button type="button" id="account-usage" role="menuitem">📊 Usage</button>
+        </div>
+      </div>
+    </aside>
+    <div id="sidebar-scrim" class="sidebar-scrim" hidden></div>
+
   <div class="app">
     <header class="app-header">
+      <button type="button" id="sidebar-toggle" class="icon-button sidebar-toggle" aria-expanded="false"
+              aria-controls="sidebar" title="Conversations" aria-label="Conversations">☰</button>
       <div class="app-header-text">
         <div class="brand">🤖 LLM Council</div>
         <div class="subtitle">Ask anything — up to 28 free models answer, and the best one wins.</div>
@@ -151,6 +181,7 @@
     </form>
     <div class="composer-hint">Drop files anywhere on this page to attach them.</div>
   </div>
+  </div><!-- /.shell -->
 
   <div id="drop-overlay" class="drop-overlay" hidden><span>Drop files to attach</span></div>
 
@@ -186,6 +217,20 @@
     </form>
   </dialog>
 
+  <!-- Usage (feat/memory). A view over what this server actually MEASURED —
+       run counts, agent win/failure rates, modes. Deliberately shows no quota
+       gauge: this app cannot see the router's provider quotas, and the page
+       says so instead of inventing a number. -->
+  <dialog id="usage-dialog" class="settings-dialog usage-dialog" aria-labelledby="usage-title">
+    <form method="dialog" class="settings-form">
+      <header class="settings-head">
+        <h2 id="usage-title">Usage</h2>
+        <button type="submit" class="icon-button" aria-label="Close usage" title="Close">✕</button>
+      </header>
+      <div id="usage-body" class="usage-body"></div>
+    </form>
+  </dialog>
+
   <!-- Prism is vendored locally (see scripts/vendor-prism.mjs), not pulled
        from a CDN — the deploy may sit behind an egress policy. -->
   <script>window.Prism = window.Prism || {}; window.Prism.manual = true;</script>
@@ -193,6 +238,10 @@
   <script src="settings.js"></script>
   <script src="codeview.js"></script>
   <script src="workspaces.js"></script>
+  <!-- SEAM (feat/memory). A classic script like settings.js, and loaded BEFORE
+       app.js (a module, hence deferred) so window.YanaSidebar exists by the
+       time the first send can happen. -->
+  <script src="sidebar.js"></script>
 
   <!-- type="module" so app.js can import the LaTeX helpers in latex.js, which
        are unit-tested in Node. Module scripts are deferred, so the classic

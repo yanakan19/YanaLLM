@@ -855,6 +855,12 @@ function buildTexDownload(text) {
 // Where the vendored uninotes style is served from; /api/config confirms it.
 let notesStyleUrl = '/notes/uninotes.sty';
 
+/**
+ * SEAM (feat/memory): this is now the shared download helper. The sidebar's
+ * conversation export calls it through window.YanaDownload (exposed at the
+ * bottom of this file) rather than adding a third copy — codeview.js has its
+ * own for zips, and two was already one too many.
+ */
 function downloadBlob(content, name, mime) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -1193,6 +1199,18 @@ async function runChat(message, images = [], uploadIds = []) {
   // and the `mode` on the wire can never disagree.
   const subMode = activeSubMode();
 
+  // SEAM (feat/memory): the sidebar owns which conversation is open and
+  // creates one lazily on the first send. When memory is unavailable — no
+  // sidebar, no SQLite, server said `enabled: false` — this resolves to null
+  // and the request below is byte-identical to what it was before memory
+  // existed: no conversationId key at all.
+  let conversationId = null;
+  try {
+    conversationId = (await window.YanaSidebar?.ensureConversation?.(message)) ?? null;
+  } catch {
+    /* a storage failure must not cost the user their question */
+  }
+
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1215,6 +1233,7 @@ async function runChat(message, images = [], uploadIds = []) {
       ...(images.length > 0 ? { images } : {}),
       ...(uploadIds.length > 0 ? { uploadIds } : {}),
       ...(useWeb ? { web: true } : {}),
+      ...(conversationId ? { conversationId } : {}),
       // The workspace/skill picker lives entirely in workspaces.js and
       // contributes optional keys — nothing selected, nothing sent.
       ...(mode === 'chat' ? (window.YanaWorkspaces?.selection() ?? {}) : {}),
@@ -1263,6 +1282,10 @@ async function runChat(message, images = [], uploadIds = []) {
     }
   }
 
+  // SEAM (feat/memory): the turn is now on disk, so the sidebar refreshes —
+  // this is what makes a new chat's auto-derived title appear.
+  if (conversationId) window.YanaSidebar?.refresh?.();
+
   function handleEvent(evt) {
     if (evt.type === 'status') {
       splash.querySelector('.txt').textContent = evt.message;
@@ -1286,6 +1309,17 @@ async function runChat(message, images = [], uploadIds = []) {
       chip.textContent = `Agent ${evt.agentNumber} ${evt.ok ? '✓' : '✗'}`;
       agentLog.appendChild(chip);
       thread.scrollTop = thread.scrollHeight;
+    } else if (evt.type === 'memory') {
+      // Only worth saying when something was LEFT OUT — "the council can see
+      // the last 6 of your 11 turns" is actionable; "it can see all of them"
+      // is noise on every single message.
+      if (evt.droppedTurns > 0) {
+        addNote(
+          `Memory: the council was given the last ${evt.includedTurns} of ${evt.turns} turns — ` +
+            `${evt.droppedTurns} older one${evt.droppedTurns === 1 ? '' : 's'} did not fit the history budget.`,
+        );
+        thread.appendChild(splash); // keep the live splash at the bottom
+      }
     } else if (evt.type === 'sources') {
       pendingSources = evt;
     } else if (evt.type === 'workspace') {
@@ -1396,3 +1430,44 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
 }).catch(() => {});
 
 setMode('chat');
+
+/* --------------------------------------------------------------- memory seam
+ * SEAM (feat/memory). public/sidebar.js is a classic script (like settings.js)
+ * and this is a module, so the two meet on `window` — the same arrangement
+ * workspaces.js already uses. app.js keeps ownership of the thread DOM; the
+ * sidebar only asks it to clear or to repaint a stored conversation.
+ */
+window.YanaDownload = downloadBlob;
+window.YanaChat = {
+  /** Empty the thread for a brand-new chat. */
+  clear() {
+    thread.innerHTML = '';
+    staged = [];
+    attached = [];
+    renderAttachments();
+    renderChips();
+  },
+  /** Repaint a stored conversation. Winners only — that is what was stored. */
+  load(conversation) {
+    thread.innerHTML = '';
+    const runs = new Map((conversation.runs ?? []).map((r) => [r.turn, r]));
+    for (const m of conversation.messages ?? []) {
+      if (m.role === 'user') {
+        addMessage(m.content, 'user');
+        if (m.meta?.attachments?.length) addNote(`Attached: ${m.meta.attachments.join(', ')}`);
+      } else {
+        addMessage(m.content, 'bot');
+        const run = runs.get(m.turn);
+        if (run?.winnerAgent) {
+          addNote(
+            `Agent ${run.winnerAgent} won this turn, out of ${run.respondedCount} that answered.` +
+              (run.failedCount ? ` ${run.failedCount} failed.` : ''),
+          );
+        }
+      }
+    }
+    thread.scrollTop = thread.scrollHeight;
+  },
+  isBusy: () => busy,
+  addNote,
+};
