@@ -447,6 +447,175 @@ written by a hand-rolled STORE-method (uncompressed) writer in
 `public/codeview.js`: no dependency, no native binary, and a handful of small
 text files does not need deflate.
 
+## Notes mode
+
+`POST /api/chat` takes an optional `mode: "notes"`, which turns the council
+into a study-notes writer: it reads whatever source material the request
+carries (attached PDFs/docx, an ingested workspace, fetched web pages) and
+returns one structured, uniformly formatted notes document.
+
+```bash
+curl -N localhost:4000/api/chat \
+  -H 'content-type: application/json' \
+  -d '{"message":"notes on this week","mode":"notes","notesFormat":"latex",
+       "notesSubject":"ES386 Dynamics of Vibrating Systems","uploadIds":["up_…"]}'
+```
+
+* `mode` — `"chat"` (default), `"code"` or `"notes"`. Anything else is a
+  **400 `invalid_mode`**. `mode` is a single value, so notes and code can
+  never both be active.
+* `notesFormat` — optional, only valid alongside `mode: "notes"`, matched
+  against an allowlist (`server/notesMode.js`, served by `GET /api/config` as
+  `notesFormats`) with aliases resolved (`md` → `markdown`, `tex`/`uninotes` →
+  `latex`). Unknown formats are a **400 `unsupported_notes_format`**, never a
+  silent fallback. Defaults to `markdown`.
+* `notesSubject` — optional free text (≤120 chars), only valid alongside
+  `mode: "notes"`. It is the module/topic label that goes in the document
+  header, and it is the one thing that makes the LaTeX output look like a real
+  module's notes rather than a generic article.
+
+### Where it comes from
+
+Notes mode is a carry-over of **[yanakan19/YanaNotesGenerator](https://github.com/yanakan19/YanaNotesGenerator)**,
+a Claude Code slash command that turns a folder of a week's lecture slides,
+worksheets and solutions into a compiled LaTeX notes PDF. What that project
+is really made of is two halves, and only one of them can exist inside a chat
+app:
+
+**Carried over — the document contract and the writing rules** (these are what
+make its output good, and they live in `server/notesMode.js`):
+
+* the fixed section order: title, content in delivery order, **Key Summary**,
+  **Worked Examples Q&A**, **Revision Questions and Answers**, never
+  reordered, never dropped;
+* every displayed equation followed on first use by a variable list in the
+  fixed `Term: FullName (UNITS)` form;
+* worked examples and revision answers in Q&A form: the question exactly as
+  given, then `Step 1:`, `Step 2:` … each a plain-English sentence before the
+  maths, ending in a stated result and what it means physically;
+* "compact but complete" — nothing technical may be summarised away;
+* **no dashes or hyphens in prose**, so the notes paste cleanly into a
+  handwritten open-book answer (maths, code, file names and LaTeX commands are
+  exempt). This is checked, and reported, but never silently rewritten;
+* the shared LaTeX style itself: `templates/uninotes.sty` is vendored verbatim
+  and served at **`/notes/uninotes.sty`**, so a downloaded `.tex` compiles to
+  the same look as the original project's notes.
+
+**Not carried over — the local pipeline** (it has no meaning in a stateless
+web app, and pretending otherwise would be dishonest):
+
+* rendering PDF pages to images with `pdftoppm` and reading them page by page
+  with vision, with a per-file checkpoint cache. This app already extracts
+  text from an uploaded PDF (`server/fileExtract.js`), and its vision path is
+  a separate feature;
+* cropping diagrams out of slides into `figures/*.png`. **Generated notes
+  contain no figures at all** — this is the single biggest thing lost in the
+  port;
+* running `pdflatex` — **this app never compiles a PDF**. It hands you `.md`
+  and `.tex` and the style file; you compile;
+* writing a module/week folder tree to disk, and the git commit/push step;
+* the tutor / worksheet-merge / new-module / sync capabilities of the original
+  command. Notes mode does the GENERATE capability only. (Ordinary chat mode
+  with the generated notes re-attached is a decent stand-in for tutor mode.)
+
+### Output: the `result.notes` payload
+
+Notes output is **structured output derived from the winning answer**, so —
+exactly like code mode's `result.code` — it rides on the existing `result`
+event rather than inventing an SSE event of its own (see "SSE events"):
+
+```jsonc
+"notes": {
+  "mode": "notes",
+  "format": "markdown",
+  "subject": "ES386 Dynamics",       // only when supplied
+  "title": "ES386 Week 6: Modal Analysis",
+  "body": "# ES386 Week 6…",          // the notes themselves
+  "headings": [{ "level": 1, "text": "…" }],
+  "sections": [                        // the mandatory closing sections
+    { "key": "summary",  "heading": "Key Summary", "present": true },
+    { "key": "worked",   "heading": "Worked Examples Q&A", "present": true },
+    { "key": "revision", "heading": "Revision Questions and Answers", "present": false }
+  ],
+  "lint":  { "count": 2, "clean": false, "hits": [{ "line": 14, "text": "…" }] },
+  "files": [ { "name": "ES386_Week_6.md",  "mime": "text/markdown",   "content": "…" },
+             { "name": "ES386_Week_6.tex", "mime": "application/x-tex", "content": "…" } ],
+  "styleUrl": "/notes/uninotes.sty",
+  "compiled": false
+}
+```
+
+`sections` and `lint` **report**, they do not repair: a missing Key Summary or
+a dash in the prose is shown to the user rather than patched behind their
+back, because editing the winning answer would make the downloads disagree
+with the answer the council actually produced.
+
+A markdown run ships both files (the `.tex` is transformed from the markdown
+by `server/notesDoc.js` — headings, lists, display maths, fenced code and
+inline emphasis; it does **not** try to reconstruct the source project's
+tcolorbox environments from prose, which is what asking for
+`notesFormat: "latex"` directly is for). A LaTeX run ships the `.tex` only.
+Maths in the rendered answer goes through the existing KaTeX path
+(`public/latex.js`) — nothing was reimplemented for notes.
+
+### It composes notes. It does not compile them.
+
+There is no LaTeX toolchain in this app or its container, and nothing here
+runs `pdflatex`. To get the PDF: download the `.tex`, download
+`/notes/uninotes.sty` next to it, and run
+`pdflatex -interaction=nonstopmode <file>.tex` **twice** (twice, so the
+table of contents resolves).
+
+### Scoring in notes mode
+
+The default chat criteria actively **mis-rank** notes, which is why notes mode
+swaps in its own set (`buildNotesCriteria()` in `server/scoring.js`, built the
+same way `buildCodeCriteria()` is — a factory closing over the request's
+format and source text, every `score` still synchronous, pure, and taking only
+`{ content, question }`):
+
+| Criterion | Weight | What it measures |
+| --- | --- | --- |
+| `structure` | 0.24 | A real heading hierarchy **plus** the three mandatory closing sections. |
+| `coverage` | 0.22 | How much of the source material's salient vocabulary survived into the notes. With no source material it falls back to question overlap, and says so in its description. |
+| `faithfulness` | 0.18 | Invents nothing: figures and links trace back to the source text, and the answer did not fall back to general knowledge ("I cannot see your file, but…"). |
+| `notation` | 0.14 | Displayed equations with variable lists, `Step N` worked examples, a stated result, lists over prose. |
+| `concision` | 0.12 | Conversational filler and repeated padding, **not** length — a reference document is supposed to be long. |
+| `proseDiscipline` | 0.10 | The no-dashes-in-prose rule, as a score. |
+
+Why the chat criteria had to go: `concision` there caps a good answer at 900
+characters, `actionability` rewards "you should try…" advice that has no place
+in a reference document, and `safety` **docks points for exact figures**,
+which are precisely what faithful notes must carry over.
+
+**These are text heuristics, not a fact check.** `faithfulness` compares
+numbers and links against the source string; it cannot tell whether a
+correctly-copied formula was applied correctly. `coverage` counts vocabulary,
+not understanding. They rank 28 candidate answers against each other, nothing
+more. `criteriaFor({})` still returns the default chat criteria **by
+reference** — ordinary chat scoring is byte-for-byte unchanged.
+
+### Composing with the rest of the app
+
+Notes mode registers a contribution with `server/contextAssembly.js` like
+every other feature, so "make notes from this PDF", "…from this repo" and
+"…from these pages" all work, including all at once. It shares `code`'s
+priority slot (see "Composing context"): it is a fixed-size directive about
+the *shape* of the answer, so it can never crowd out the material, and it is
+the contribution whose loss would waste every other one — a truncated notes
+directive turns a carefully budgeted PDF into an unstructured summary.
+`tests/notesEndpoint.test.js` covers an upload + workspace + web notes run end
+to end.
+
+### Frontend
+
+A **📝 Notes mode** checkbox in the composer, next to the code-mode one, with
+a format picker and an optional module/topic field. Notes and code are
+mutually exclusive (ticking one unticks the other), and `setMode()` in
+`public/app.js` remains the single writer for the placeholder, `maxLength` and
+every mode affordance. The result renders through the shared rich-text/KaTeX
+renderer with download buttons for each generated file and for `uninotes.sty`.
+
 ## Vision (images)
 
 Attach an image in the composer (button, or just paste a screenshot) and the
@@ -778,7 +947,7 @@ deliberate — **do not "unify" them**:
 | Kind | Events | When | Why |
 | --- | --- | --- | --- |
 | **Progress / provenance** — its own event, emitted *before* the council's `status` events | `attachments`, `vision`, `sources`, `workspace` | as soon as the input is resolved, while the council is still running | These describe what went **into** the prompt. "Your 80-page PDF was truncated", "only 2 of 28 agents can see images", "these 4 pages were fetched" are only actionable if they arrive *before* the answer — the user can still narrow the question. |
-| **Structured output** — a payload on the existing `result` event | `result.code` (code mode's parsed blocks) | with the final result | This is derived **from** the winning answer, so it cannot exist until the answer does, and it belongs to the result rather than being a separate arrival. It also keeps the event vocabulary small. |
+| **Structured output** — a payload on the existing `result` event | `result.code` (code mode's parsed blocks), `result.notes` (notes mode's parsed document) | with the final result | This is derived **from** the winning answer, so it cannot exist until the answer does, and it belongs to the result rather than being a separate arrival. It also keeps the event vocabulary small. |
 
 The test when adding something: does it describe the **input** (own event,
 emitted early) or the **output** (payload on `result`)? The same comment
@@ -790,7 +959,8 @@ Every optional field follows the **absent-key** convention:
 `validateChatRequest({ message: 'hi' })` returns exactly `{ message: 'hi' }` —
 no `images: []`, no `uploadIds: []`, no `web: false`. A key appears only when
 the caller actually supplied it, or when a mode genuinely activates it
-(`mode: 'code'` brings `language` with it). This keeps the shape of the
+(`mode: 'code'` brings `language` with it, `mode: 'notes'` brings
+`notesFormat`). This keeps the shape of the
 overwhelmingly common request untouched as features are added, and it is why
 the original exact-shape `toEqual` assertions in
 `tests/validateChatRequest.test.js` still pass unmodified. Downstream code
@@ -798,8 +968,9 @@ reads `validated.uploadIds ?? []` and `validated.web === true`.
 
 ## Composing context
 
-Five features can each want a say in the prompt for one question: code mode's
-directive, attached files, a workspace + skills, and web retrieval. Each one
+Several features can each want a say in the prompt for one question: code
+mode's directive, notes mode's directive, attached files, a workspace +
+skills, and web retrieval. Each one
 would naturally set `runCouncil()`'s `systemPrompt` / `extraContext` — and if
 two are active at once, the second silently erases the first, so a user's
 uploaded PDF or the pages just fetched vanish with no error anywhere.
@@ -807,10 +978,14 @@ uploaded PDF or the pages just fetched vanish with no error anywhere.
 `server/contextAssembly.js` makes that impossible. Features **contribute**
 `{ source, systemPrompt, extraContext }`; the module composes them:
 
-* **Ordering** is fixed (`code → attachments → workspace → web`), not
+* **Ordering** is fixed (`code | notes → attachments → workspace → web`), not
   whatever order the route happened to build them in — so the prompt is
   reproducible. The principle: what the user put in front of us outranks what
-  the server went and fetched.
+  the server went and fetched. `notes` shares `code`'s slot via
+  `PRIORITY_ALIASES` rather than being appended: both are short, fixed-size
+  directives about the *shape* of the answer rather than material, they are
+  mutually exclusive on the wire, and keeping `SOURCE_PRIORITY` itself stable
+  means adding a mode never reshuffles the four material positions.
 * **Budget** is on the TOTAL (`CONTEXT_BUDGET_CHARS`, default 24 000), not
   per-feature. Each feature's own cap was sized as if it were the only one
   present, so three together could be triple what any of them intended. The
@@ -1120,6 +1295,13 @@ npm test            # generate-agents self-test + vitest unit tests
 npm run test:unit
 npm run test:watch
 ```
+
+Notes mode adds `tests/notesMode.test.js` (the format allowlist, the prompt's
+carried-over contract, and the absent-key validation), `tests/notesDoc.test.js`
+(fence unwrapping, heading/section inventory, the prose-dash lint, the
+markdown-to-LaTeX transform and the document wrapper) and
+`tests/notesEndpoint.test.js` (the real SSE stream, the criteria swap, and a
+notes run composed with an upload + workspace + web at once).
 
 Unit tests live in `tests/` and cover `server/scoring.js` (every criterion
 scorer plus `scoreAndRank`'s ranking), `server/council.js` (`runCouncil`

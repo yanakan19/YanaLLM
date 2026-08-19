@@ -12,6 +12,8 @@
 
 import { CODE_LANGUAGES, normalizeLanguage } from './codeMode.js';
 import { extractCodeBlocks } from './codeBlocks.js';
+import { NOTES_SECTIONS, normalizeNotesFormat, DEFAULT_NOTES_FORMAT } from './notesMode.js';
+import { unwrapDocumentFence, extractHeadings, sectionInventory, lintProseDashes } from './notesDoc.js';
 
 export const CRITERIA = [
   {
@@ -307,13 +309,267 @@ export function buildCodeCriteria(language = null) {
 /** Code criteria with no specific language requested — handy for tests. */
 export const CODE_CRITERIA = buildCodeCriteria(null);
 
-/**
- * Pick the criteria set for a run. Anything other than mode === 'code' gets
- * the untouched default text criteria.
- */
-export function criteriaFor({ mode, language } = {}) {
-  return mode === 'code' ? buildCodeCriteria(language) : CRITERIA;
+// ---------------------------------------------------------------------------
+// Notes mode criteria
+// ---------------------------------------------------------------------------
+//
+// Used ONLY when the request asked for mode: "notes". The default CRITERIA and
+// the code criteria above are untouched.
+//
+// These replace the chat criteria because the chat ones actively mis-rank
+// notes: `concision` caps a good answer at 900 characters (a week of notes is
+// tens of thousands), `actionability` rewards "you should try…" advice that
+// has no place in a reference document, and `safety` DOCKS points for exact
+// figures, which are precisely what faithful notes must carry over from the
+// source. What matters instead is the source project's contract: the fixed
+// structure, coverage of the material, inventing nothing, the Q&A/variable-list
+// notation, and the no-dashes-in-prose rule.
+//
+// HONESTY NOTE: every check below is a TEXT HEURISTIC over the answer and the
+// source text. `faithfulness` compares numbers and links against the source
+// string — it cannot tell whether a correctly-copied formula was applied
+// correctly, and `coverage` counts vocabulary, not understanding. These rank
+// 28 candidate answers against each other; they are not a correctness check.
+
+const NOTES_STOPWORDS = new Set([
+  ...STOPWORDS,
+  'from', 'into', 'each', 'when', 'then', 'than', 'they', 'their', 'there',
+  'have', 'has', 'been', 'also', 'such', 'these', 'those', 'because', 'where',
+  'which', 'while', 'here', 'both', 'more', 'most', 'some', 'any', 'all',
+  'page', 'slide', 'note', 'notes', 'section',
+]);
+
+/** The most frequent content words of the source material, as a lookup set. */
+function salientTerms(sourceText, limit = 120) {
+  const counts = new Map();
+  for (const w of words(sourceText)) {
+    if (w.length <= 3 || NOTES_STOPWORDS.has(w)) continue;
+    counts.set(w, (counts.get(w) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([w]) => w);
 }
+
+/**
+ * Structure: the fixed document skeleton the source project mandates — a
+ * heading hierarchy, plus the three closing sections (Key Summary, Worked
+ * Examples Q&A, Revision Questions and Answers) that must always be present.
+ */
+function notesStructureScore(content, format) {
+  const body = unwrapDocumentFence(content);
+  const headings = extractHeadings(body, format);
+  if (headings.length === 0) return 0;
+  const present = sectionInventory(headings).filter((s) => s.present).length;
+  let score = Math.round((present / NOTES_SECTIONS.length) * 60); // up to 60
+  if (headings.length >= 4) score += 20;
+  else if (headings.length >= 2) score += 10;
+  if (headings.some((h) => h.level >= 2)) score += 20; // real hierarchy, not a flat list
+  return Math.min(100, score);
+}
+
+/**
+ * Coverage: how much of the source material's salient vocabulary survived into
+ * the notes. With no source material the notes are being written from the
+ * question alone, so it falls back to the question-overlap measure.
+ */
+function notesCoverageScore(content, question, sourceText) {
+  const terms = sourceText ? salientTerms(sourceText) : [];
+  if (terms.length === 0) return keywordOverlapScore(content, question);
+  const cWords = new Set(words(content));
+  const hits = terms.filter((t) => cWords.has(t)).length;
+  // Complete coverage of the top vocabulary is not realistic (and demanding it
+  // would reward copying), so the curve saturates well before 100%.
+  return Math.min(100, Math.round((hits / terms.length) * 125));
+}
+
+const NO_SOURCE_MARKERS = [
+  /\bas an ai\b/i,
+  /\bi (?:do not|don't) have access\b/i,
+  /\bi (?:cannot|can't) (?:see|read|access|open)\b/i,
+  /\bno (?:file|document|source|material) (?:was )?(?:provided|attached)\b/i,
+  /\bplease (?:upload|provide|attach)\b/i,
+];
+
+/**
+ * Faithfulness: nothing in the notes that the source material does not
+ * support. Checks the two kinds of invention a text heuristic can actually
+ * see — numbers and links that appear nowhere in the source — plus the
+ * "I cannot see your file, here is what I know about the topic" failure that
+ * turns notes into a generic essay.
+ */
+function notesFaithfulnessScore(content, sourceText) {
+  const body = unwrapDocumentFence(content);
+  let score = 100;
+
+  if (NO_SOURCE_MARKERS.some((re) => re.test(body))) score -= 45;
+
+  const urls = body.match(/https?:\/\/[^\s)>\]]+/g) ?? [];
+  if (urls.length > 0) {
+    const unsupported = sourceText ? urls.filter((u) => !sourceText.includes(u.replace(/[.,;]$/, ''))).length : urls.length;
+    score -= Math.min(30, unsupported * 15);
+  }
+
+  if (sourceText) {
+    // Multi-digit figures are the ones worth checking: single digits appear in
+    // list numbering, step counts and section numbers.
+    const numbers = [...new Set((body.match(/\b\d[\d.,]*\d\b/g) ?? []).map((n) => n.replace(/[.,]$/, '')))];
+    if (numbers.length >= 3) {
+      const unsupported = numbers.filter((n) => !sourceText.includes(n)).length;
+      const ratio = unsupported / numbers.length;
+      if (ratio > 0.5) score -= 30;
+      else if (ratio > 0.25) score -= 15;
+    }
+    // Declaring a gap instead of filling it is exactly the behaviour asked for.
+    if (/gaps? in the source/i.test(body)) score += 10;
+  }
+
+  return Math.max(0, Math.min(100, score));
+}
+
+/**
+ * Notation: the study-notes conventions that make the document usable —
+ * displayed equations followed by a variable list, `Step N:` worked examples,
+ * a question/result shape, and tables or lists rather than paragraphs of
+ * everything.
+ */
+function notesNotationScore(content, format) {
+  const body = unwrapDocumentFence(content);
+  let score = 20;
+  const hasDisplayMath = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\begin\{(equation|align|gather)/.test(body);
+  const hasVarList = /\\begin\{varlist\}|\\vitem(nd)?\{/.test(body) || /^\s*[^\s:]{1,24}:\s+.+\([^)]*\)\s*$/m.test(body);
+  const hasSteps = /(^|\n)\s*(\\wstep\{\d+\}|\*{0,2}Step\s*\d+\*{0,2}\s*[:.])/i.test(body);
+  const hasResult = /(^|\n)\s*(\\result\{|\*{0,2}Result\*{0,2}\s*[:.])/i.test(body);
+  const hasList = /(^|\n)\s*([-*+]\s|\d+[.)]\s|\\item\b)/.test(body);
+
+  if (hasDisplayMath) score += 20;
+  // A variable list only earns its 20 points when there is maths to explain.
+  if (hasVarList && hasDisplayMath) score += 20;
+  if (hasSteps) score += 20;
+  if (hasResult) score += 10;
+  if (hasList) score += 10;
+  if (format === 'latex' && /\\begin\{(examplebox|revisionbox|keybox|defbox|warningbox)\}\{/.test(body)) score += 10;
+  return Math.min(100, score);
+}
+
+const NOTES_FILLER = [
+  /\bhere (?:are|is) (?:your|the) (?:notes|summary)\b/i,
+  /\bi hope this helps\b/i,
+  /\blet me know if\b/i,
+  /\bin (?:conclusion|summary), (?:it is|these) (?:important|notes)\b/i,
+  /\bas (?:we|you) (?:can see|mentioned earlier)\b/i,
+  /\bit is (?:important|worth) (?:to note|noting) that\b/i,
+  /\bin (?:today's|the modern) world\b/i,
+];
+
+/**
+ * Concision, on a notes scale rather than a chat one: a reference document is
+ * SUPPOSED to be long, so length itself is not penalised. What is penalised is
+ * conversational filler, and a document so short it cannot be complete.
+ */
+function notesConcisionScore(content) {
+  const body = unwrapDocumentFence(content);
+  const len = body.length;
+  if (len === 0) return 0;
+  let score = 100;
+  if (len < 400) score = 35; // too thin to be a set of notes
+  else if (len < 900) score = 65;
+  const filler = NOTES_FILLER.filter((re) => re.test(body)).length;
+  score -= filler * 18;
+  // Repeated identical lines are padding rather than structure.
+  const lines = body.split('\n').map((l) => l.trim()).filter((l) => l.length > 40);
+  if (lines.length > 0) {
+    const repeatRatio = 1 - new Set(lines).size / lines.length;
+    if (repeatRatio > 0.1) score -= Math.round(repeatRatio * 60);
+  }
+  return Math.max(0, Math.min(100, score));
+}
+
+/**
+ * Prose discipline: the source project's A7 lint, as a score. Dashes and
+ * hyphens used as punctuation or to join words in sentence text, with maths,
+ * code, LaTeX commands, file names and URLs exempt.
+ */
+function notesProseDisciplineScore(content) {
+  const body = unwrapDocumentFence(content);
+  const { count } = lintProseDashes(body, { maxHits: 50 });
+  if (count === 0) return 100;
+  const lines = Math.max(1, body.split('\n').filter((l) => l.trim()).length);
+  const rate = count / lines;
+  return Math.max(0, Math.round(100 - rate * 400));
+}
+
+/**
+ * Notes-mode criteria for a requested format and the source material the notes
+ * are being written FROM. Each `score` stays SYNCHRONOUS and PURE and receives
+ * only { content, question } — the format and the source text are closed over
+ * here rather than widening that contract, exactly as buildCodeCriteria closes
+ * over the language.
+ */
+export function buildNotesCriteria({ format = DEFAULT_NOTES_FORMAT, sourceText = null } = {}) {
+  const formatId = normalizeNotesFormat(format) ?? DEFAULT_NOTES_FORMAT;
+  const source = typeof sourceText === 'string' && sourceText.trim() ? sourceText : null;
+  return [
+    {
+      key: 'structure',
+      weight: 0.24,
+      describe:
+        'Fixed notes skeleton: a real heading hierarchy plus the Key Summary, Worked Examples Q&A and Revision Questions and Answers sections',
+      score: ({ content }) => notesStructureScore(content, formatId),
+    },
+    {
+      key: 'coverage',
+      weight: 0.22,
+      describe: source
+        ? "How much of the source material's key vocabulary survived into the notes (text heuristic)"
+        : 'No source material was supplied, so this falls back to overlap with the question',
+      score: ({ content, question }) => notesCoverageScore(content, question, source),
+    },
+    {
+      key: 'faithfulness',
+      weight: 0.18,
+      describe:
+        'Invents nothing: figures and links trace back to the source, and it does not fall back to general knowledge (text heuristic, NOT a fact check)',
+      score: ({ content }) => notesFaithfulnessScore(content, source),
+    },
+    {
+      key: 'notation',
+      weight: 0.14,
+      describe:
+        'Study-notes notation: displayed equations with variable lists, Step N worked examples, a stated result, lists over prose',
+      score: ({ content }) => notesNotationScore(content, formatId),
+    },
+    {
+      key: 'concision',
+      weight: 0.12,
+      describe: 'No conversational filler or repeated padding, and long enough to actually be notes',
+      score: ({ content }) => notesConcisionScore(content),
+    },
+    {
+      key: 'proseDiscipline',
+      weight: 0.1,
+      describe:
+        'No dashes or hyphens used as punctuation in prose, so the notes paste cleanly into a handwritten answer',
+      score: ({ content }) => notesProseDisciplineScore(content),
+    },
+  ];
+}
+
+/** Notes criteria with defaults and no source material — handy for tests. */
+export const NOTES_CRITERIA = buildNotesCriteria();
+
+/**
+ * Pick the criteria set for a run. Anything other than mode === 'code' or
+ * mode === 'notes' gets the untouched default text criteria, returned BY
+ * REFERENCE (tests assert `criteriaFor({}) === CRITERIA`).
+ */
+export function criteriaFor({ mode, language, notesFormat, sourceText } = {}) {
+  if (mode === 'code') return buildCodeCriteria(language);
+  if (mode === 'notes') return buildNotesCriteria({ format: notesFormat, sourceText });
+  return CRITERIA;
+}
+
 
 /**
  * Score every agent's answer independently, then rank. Returns the matrix so
@@ -321,7 +577,8 @@ export function criteriaFor({ mode, language } = {}) {
  * exposing which real model produced it.
  *
  * `options` is optional and defaults to the original text-chat behaviour:
- * `{ mode: 'code', language }` swaps in the code criteria above.
+ * `{ mode: 'code', language }` swaps in the code criteria, and
+ * `{ mode: 'notes', notesFormat, sourceText }` the notes criteria.
  */
 export function scoreAndRank(question, agentAnswers, options = {}) {
   const criteriaSet = criteriaFor(options);

@@ -37,11 +37,30 @@ export const CONTEXT_BUDGET_CHARS = Number(process.env.CONTEXT_BUDGET_CHARS) || 
  * is a short directive that shapes the entire answer and costs almost nothing;
  * `web` is last because it is the only source the user did not hand us
  * directly, and the one whose loss degrades the answer most gracefully.
+ *
+ * This list is the DOCUMENTED order and is deliberately stable: a source that
+ * shares an existing slot is aliased below rather than appended, so adding one
+ * never silently reshuffles the four positions above.
  */
 export const SOURCE_PRIORITY = ['code', 'attachments', 'workspace', 'web'];
 
+/**
+ * Sources that occupy an EXISTING priority slot rather than a new one.
+ *
+ * `notes` sits in `code`'s slot because it is the same kind of thing: a short,
+ * fixed-size directive about the SHAPE of the answer (~2kB of formatting
+ * contract), not material. It can therefore never crowd the material out, and
+ * it is the one contribution whose loss would make every other source useless
+ * — a truncated notes directive turns a carefully budgeted PDF into an
+ * unstructured summary, so it must outrank attachments, workspace and web.
+ * `code` and `notes` are mutually exclusive on the wire (one `mode` per
+ * request), so sharing a slot never actually arbitrates between them; the
+ * stable sort keeps call order if they ever did meet.
+ */
+export const PRIORITY_ALIASES = Object.freeze({ notes: 'code' });
+
 function priorityOf(source) {
-  const i = SOURCE_PRIORITY.indexOf(source);
+  const i = SOURCE_PRIORITY.indexOf(PRIORITY_ALIASES[source] ?? source);
   return i === -1 ? SOURCE_PRIORITY.length : i;
 }
 
