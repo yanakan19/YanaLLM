@@ -37,6 +37,10 @@ const webToggle = document.getElementById('web-toggle');
 const webCheckbox = document.getElementById('web');
 const screenToggle = document.getElementById('screen-toggle');
 const screenCheckbox = document.getElementById('screen');
+// SEAM (feat/synth): the judge-synthesis toggle. Same `dataset.enabled`
+// handshake as screening/web — setMode stays the single writer.
+const synthToggle = document.getElementById('synth-toggle');
+const synthCheckbox = document.getElementById('synthesize');
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -48,11 +52,12 @@ const PLACEHOLDERS = {
   chat: 'Ask something…',
   image: 'Describe an image… (or type /image … in either mode)',
   rewrite: 'Paste the prose to rewrite — or attach a file and add an instruction…',
+  fast: 'Ask something — one model, no council…',
   // Sub-mode overrides, applied on top of `chat`.
   code: 'Describe the code you need…',
   notes: 'What notes do you need? Attach the source material first…',
 };
-let maxChars = { chat: 4000, image: 1000, rewrite: 4000 };
+let maxChars = { chat: 4000, image: 1000, rewrite: 4000, fast: 4000 };
 
 // ---------------------------------------------------------------------------
 // THE MODE MATRIX
@@ -96,6 +101,14 @@ let maxChars = { chat: 4000, image: 1000, rewrite: 4000 };
 // docAttach is `true` everywhere because that is what the code did before this
 // refactor, not because image mode has a use for an uploaded .docx. Left
 // as-is deliberately: changing it is a UX decision, not a merge decision.
+//   synth        — SEAM (feat/synth): offer the judge-synthesis toggle. It is
+//                  a flag like `screen`, not a mode, and it only means
+//                  anything where a council actually ranks several answers —
+//                  so it is off in image mode (different endpoint) and in fast
+//                  mode (one answer, nothing to combine). The server 400s the
+//                  fast+synthesize combination, so hiding it here and gating
+//                  it in the request builder keeps the UI from ever sending a
+//                  request it knows will be rejected.
 const MODE_CONFIG = {
   chat: {
     council: true,
@@ -103,6 +116,7 @@ const MODE_CONFIG = {
     code: true,
     notes: true,
     screen: 'user',
+    synth: true,
     web: true,
     imageAttach: true,
     docAttach: true,
@@ -113,6 +127,7 @@ const MODE_CONFIG = {
     code: false,
     notes: false,
     screen: 'off',
+    synth: false,
     web: false,
     imageAttach: false,
     docAttach: true,
@@ -123,8 +138,24 @@ const MODE_CONFIG = {
     code: false,
     notes: false,
     screen: 'forced',
+    synth: true,
     web: false,
     imageAttach: false,
+    docAttach: true,
+  },
+  // SEAM (feat/synth). Fast mode is ONE model call: no fan-out, no scoring,
+  // no synthesis, and no screening panel (the server rejects `screen: true`
+  // here rather than ignoring it). Context still applies, so both attachment
+  // buttons and the web toggle stay available.
+  fast: {
+    council: false,
+    controlsRow: true,
+    code: false,
+    notes: false,
+    screen: 'off',
+    synth: false,
+    web: true,
+    imageAttach: true,
     docAttach: true,
   },
 };
@@ -223,6 +254,10 @@ function setMode(next) {
     show(screenToggle, false);
   }
 
+  // SEAM (feat/synth). Judge synthesis — same `dataset.enabled` handshake as
+  // screening and web, and setMode remains the single writer.
+  show(synthToggle, cfg.synth && synthToggle?.dataset.enabled === '1');
+
   // Web access — same `dataset.enabled` handshake.
   show(webToggle, cfg.web && webToggle?.dataset.enabled === '1');
 
@@ -295,7 +330,7 @@ function setBusy(next) {
   // what the in-flight request meant were not, so a user could untick "Notes"
   // while notes were being generated and watch a result arrive that the UI no
   // longer claimed to have asked for. Found by e2e/ui.e2e.js.
-  for (const box of [codeModeToggle, notesModeToggle, screenCheckbox, webCheckbox]) {
+  for (const box of [codeModeToggle, notesModeToggle, screenCheckbox, webCheckbox, synthCheckbox]) {
     if (box) box.disabled = next || (box === screenCheckbox && configFor(mode).screen === 'forced');
   }
   // The pickers stay in setMode's hands; re-applying restores exactly the
@@ -560,6 +595,79 @@ function addRanking(result) {
   details.appendChild(table);
   thread.appendChild(details);
   thread.scrollTop = thread.scrollHeight;
+}
+
+// ---------------------------------------------------------------------------
+// SEAM (feat/synth): judge synthesis + fast mode rendering.
+// ---------------------------------------------------------------------------
+
+/**
+ * The text the user actually reads. The ONE place this rule lives on the
+ * client, mirroring `finalContent` in server/index.js: a synthesis that was
+ * kept supersedes the winner, a synthesis that fell back does not.
+ */
+function finalAnswer(result) {
+  return result.synthesis?.used ? result.synthesis.content : result.winner.content;
+}
+
+/**
+ * Says whether synthesis happened AND whether it helped — including, loudly,
+ * when it did not, because "we spent an extra call and threw the result away"
+ * is exactly the thing a user would otherwise never find out about.
+ */
+function addSynthesisReport(syn) {
+  const details = document.createElement('details');
+  details.className = 'ranking synthesis';
+
+  const summary = document.createElement('summary');
+  if (syn.used) {
+    const better = syn.delta > 0 ? `scored ${syn.delta} higher than` : 'scored level with';
+    summary.textContent =
+      `⚗️ Synthesised from the top ${syn.sources.length} answers — ${better} the best single answer ` +
+      `(${syn.synthesisScore} vs ${syn.winnerScore})`;
+  } else if (syn.fallback?.reason === 'scored_worse') {
+    summary.textContent =
+      `⚗️ Synthesis was discarded — it scored ${syn.synthesisScore} against the winner's ${syn.winnerScore}, ` +
+      'so you are reading the original best answer';
+  } else if (syn.fallback?.reason === 'judge_failed') {
+    summary.textContent = '⚗️ The judge could not answer — you are reading the original best answer';
+  } else {
+    summary.textContent = '⚗️ Synthesis was skipped — you are reading the original best answer';
+  }
+  details.appendChild(summary);
+
+  const body = document.createElement('div');
+  const rows = [
+    `Judge model: ${syn.judgeModel}`,
+    syn.sources.length
+      ? `Combined, anonymously: ${syn.sources.map((s) => `${s.label} = Agent ${s.agentNumber} (rank #${s.rank}, ${s.score})`).join(' · ')}`
+      : null,
+    syn.fallback ? `Why the fallback fired: ${syn.fallback.detail}` : null,
+    'Scored on exactly the criteria the panel was scored on — the same local heuristic, not a second opinion. ' +
+      'It measures the shape of an answer, never whether it is correct.',
+  ].filter(Boolean);
+  // Built with textContent, not innerHTML: `fallback.detail` and the model id
+  // are server-supplied strings and must never be parsed as markup.
+  for (const r of rows) {
+    const p = document.createElement('p');
+    p.textContent = r;
+    body.appendChild(p);
+  }
+  details.appendChild(body);
+
+  thread.appendChild(details);
+  thread.scrollTop = thread.scrollHeight;
+}
+
+/** Fast mode's stand-in for the scoring matrix: there deliberately isn't one. */
+function addFastNote(result) {
+  const bits = [`⚡ Fast mode — one model, no council, nothing ranked.`];
+  if (result.routedVia) bits.push(`Routed via ${result.routedVia}.`);
+  if (result.attemptedModels?.length > 1) {
+    bits.push(`Asked for ${result.requestedModel}; this router fell back to ${result.attemptedModels.at(-1)}.`);
+  }
+  if (typeof result.latencyMs === 'number') bits.push(`${(result.latencyMs / 1000).toFixed(1)}s.`);
+  addNote(bits.join(' '));
 }
 
 // feat/workspace: shows which files the answer was actually grounded in, and
@@ -1185,7 +1293,13 @@ async function runChat(message, images = [], uploadIds = []) {
   // Read here, not in the submit handler, so the toggle stays a one-line
   // concern of the request itself.
   // Web access is a Council-mode affordance, like code mode and attachments.
-  const useWeb = mode === 'chat' && Boolean(webCheckbox && webCheckbox.checked);
+  // SEAM (feat/synth): fast mode takes context, so the web toggle applies
+  // there too — MODE_CONFIG.web is the single source of truth for that.
+  const useWeb = configFor(mode).web && Boolean(webCheckbox && webCheckbox.checked);
+  // SEAM (feat/synth): gated on the same table entry that decides whether the
+  // toggle is even visible, so the UI can never send a flag the server would
+  // 400 (fast + synthesize).
+  const useSynthesis = configFor(mode).synth && Boolean(synthCheckbox && synthCheckbox.checked);
   // Rewrite mode always screens server-side, so sending the flag there would
   // be noise; in chat mode it is the user's toggle.
   const useScreen = mode === 'chat' && Boolean(screenCheckbox && screenCheckbox.checked);
@@ -1199,6 +1313,9 @@ async function runChat(message, images = [], uploadIds = []) {
     body: JSON.stringify({
       message,
       ...(mode === 'rewrite' ? { mode: 'rewrite' } : {}),
+      // SEAM (feat/synth)
+      ...(mode === 'fast' ? { mode: 'fast' } : {}),
+      ...(useSynthesis ? { synthesize: true } : {}),
       ...(subMode === 'code'
         ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
         : {}),
@@ -1297,7 +1414,9 @@ async function runChat(message, images = [], uploadIds = []) {
     } else if (evt.type === 'result') {
       splash.remove();
       if (!evt.result.ok) {
-        addMessage(`Council failed: ${evt.result.error}`, 'bot');
+        // SEAM (feat/synth): fast mode has no council to blame.
+        const what = evt.result.council === false ? 'Fast mode failed' : 'Council failed';
+        addMessage(`${what}: ${evt.result.error}`, 'bot');
         if (pendingSources) addSources(pendingSources);
         return;
       }
@@ -1314,14 +1433,22 @@ async function runChat(message, images = [], uploadIds = []) {
         window.CouncilCode.renderCodeResult(el, evt.result.code);
         thread.scrollTop = thread.scrollHeight;
       } else {
-        addMessage(evt.result.winner.content, 'bot');
+        // SEAM (feat/synth): the same rule the server uses — a synthesised
+        // answer is what the user reads, otherwise the pick-best winner. The
+        // notes/code branches above are already built from the same text
+        // server-side, so only this branch needs to choose.
+        addMessage(finalAnswer(evt.result), 'bot');
       }
       if (pendingSources) addSources(pendingSources);
       // Rewrite mode's before/after supersedes the plain screening card — it
       // contains the same "after" data plus the comparison.
       if (evt.result.rewrite) addRewriteReport(evt.result.rewrite);
       else if (evt.result.screening) addScreening(evt.result.screening);
-      addRanking(evt.result);
+      // SEAM (feat/synth): what the judge did, and whether it helped.
+      if (evt.result.synthesis) addSynthesisReport(evt.result.synthesis);
+      // A single-model answer was never ranked, so there is no matrix to show.
+      if (evt.result.council === false) addFastNote(evt.result);
+      else addRanking(evt.result);
     } else if (evt.type === 'error') {
       splash.querySelector('.txt').textContent = `Error: ${evt.message}`;
       splash.querySelector('.spinner').style.display = 'none';
@@ -1342,7 +1469,7 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
       'bot',
     );
   }
-  if (cfg.maxMessageChars) maxChars.chat = cfg.maxMessageChars;
+  if (cfg.maxMessageChars) maxChars.chat = maxChars.fast = cfg.maxMessageChars;
   if (cfg.maxImagePromptChars) maxChars.image = cfg.maxImagePromptChars;
   setMode(mode); // re-apply so the input picks up the server's real cap
   if (Array.isArray(cfg.notesFormats) && notesFormatSelect) {
@@ -1383,6 +1510,25 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
   if (screenToggle && cfg.screening?.enabled) {
     screenToggle.dataset.enabled = '1';
     setMode(mode);
+  }
+  // SEAM (feat/synth). An older server that does not list `fast` among its
+  // modes would 400 the request, so do not offer the button at all.
+  if (Array.isArray(cfg.modes) && !cfg.modes.includes('fast')) {
+    document.getElementById('mode-fast')?.remove();
+  }
+  // SEAM (feat/synth). Only offer synthesis if the server has it, and honour
+  // the operator's global default as the checkbox's initial state so what the
+  // box shows is what the request will actually do.
+  if (synthToggle && cfg.synthesis?.enabled) {
+    synthToggle.dataset.enabled = '1';
+    if (synthCheckbox && cfg.synthesis.defaultOn) synthCheckbox.checked = true;
+    if (cfg.synthesis.judgeModel) {
+      synthToggle.title =
+        `Judge: ${cfg.synthesis.judgeModel}. It reads the top ${cfg.synthesis.topN} answers anonymously and writes one ` +
+        `combined answer — ${cfg.synthesis.extraModelCallsPerQuestion} extra model call per question. If the combined ` +
+        'answer scores worse than the winner, the winner is kept.';
+    }
+    setMode(mode); // setMode is the single writer for the affordance
   }
   // Only offer the toggle if the server will honour it. When no search
   // provider is reachable it still has a job: pasted links are read.

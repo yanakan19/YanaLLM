@@ -92,6 +92,9 @@
       <button type="button" id="mode-image" class="mode" data-mode="image" aria-pressed="false">🎨 Image</button>
       <button type="button" id="mode-rewrite" class="mode" data-mode="rewrite" aria-pressed="false"
               title="Rewrite prose so it reads less like default LLM output, and show what changed.">✍️ Rewrite</button>
+      <!-- SEAM (feat/synth) -->
+      <button type="button" id="mode-fast" class="mode" data-mode="fast" aria-pressed="false"
+              title="One model instead of the full council. Much faster — no scoring matrix, no synthesis.">⚡ Fast</button>
     </div>
 
     <div id="attachments" class="attachments" hidden></div>
@@ -122,6 +125,12 @@
                title="Check the winning answer against documented AI-writing tells, and rank the council's answers on it. A heuristic — never proof of who wrote something.">
           <input id="screen" type="checkbox" />
           <span>🔍 Screen writing</span>
+        </label>
+        <!-- SEAM (feat/synth) -->
+        <label id="synth-toggle" class="mode-toggle" hidden
+               title="After ranking, send the top answers to one judge model anonymously and have it write a single combined answer. Costs one extra model call. If the combined answer scores worse than the winner, the winner is kept.">
+          <input id="synthesize" type="checkbox" />
+          <span>⚗️ Synthesise</span>
         </label>
         <label id="web-toggle" class="web-toggle" hidden title="Search the web and read the top results before the council answers. Pasting a link reads that page either way.">
           <input id="web" type="checkbox" />

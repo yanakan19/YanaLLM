@@ -408,6 +408,75 @@ There is also a robustness argument: because scoring is local, the availability
 of the *ranking* stage is decoupled from provider availability entirely. As
 long as one agent answers, ranking always completes.
 
+### Judge synthesis (`synthesize: true`) — and why it does not contradict the above
+
+`server/synthesis.js` adds an **optional** judge pass. It does not replace the
+local scorer, and every objection above still stands — which is exactly why it
+is shaped the way it is:
+
+| Objection | How synthesis is constrained |
+| --- | --- |
+| Cost | **Opt-in, off by default.** Exactly **+1 provider request per question**, and only the top **3** answers are sent (not all 28), so the judge prompt stays bounded. `SYNTHESIS_ENABLED=true` flips the operator default; `synthesize` on the request always wins. |
+| Latency | A serial round trip after the fan-out, and not a silent one: the UI gets a `status` event ("Synthesising the best answer from the top 3…") so the extra wait is explained. |
+| Determinism | The *ranking* stays pure. The judge's answer is scored by that same pure function, so the decision to keep or discard it is deterministic given the judge's text. |
+| Recursive hallucination risk | The important one. The judge is **not** put "in the one position that decides what the user sees" — see below. |
+
+**The safety property.** The synthesised answer is scored with the *same
+criteria set the panel was scored with* — the identical `scoring` object is
+threaded from the route into `runSynthesis`, so `criteriaFor` composes the same
+mode-specific base (code/notes) and the same optional `naturalness` layer. If
+the judge's answer scores **strictly below** the original winner, the original
+winner is returned and the payload says so, carrying both numbers and the
+reason. A tie is kept. So synthesis can only ever leave the answer level or
+better *on the measure this app already uses to choose an answer*. A judge that
+fails, times out, is rate-limited or returns junk degrades to the pick-best
+winner; the request never errors.
+
+That is a real guarantee, but note its exact scope: it is a guarantee about the
+heuristic score, not about correctness. The scorer measures the shape of an
+answer (§3), so "did not score worse" is not "is not more wrong". The honest
+claim is that synthesis cannot regress the thing the engine already optimises.
+
+**Why the judge is not streamed.** The judge's answer is the final answer, so
+streaming it would be the nicer UX — and FreeLLMAPI's own `fusion.ts` does
+stream its judge. We deliberately do not, because we cannot decide whether to
+*keep* the judge's answer until we have all of it and have scored it. Streaming
+would commit to it at the first token and make the worse-than-winner fallback
+impossible. The fallback is worth more than the incremental render.
+
+**Anonymity holds through the judge.** Candidates reach it as "Response 1..N"
+in rank order, with no model id, provider, agent number or score — and it is
+not told which one the local scorer preferred, since that would reintroduce
+precisely the deference to authority that anonymity exists to remove.
+
+**Judge default: `auto:smart`.** FreeLLMAPI resolves `auto:<axis>` against its
+own live per-model scores and fails over across the whole ordered chain
+(`router.ts`, `GLOBAL_SORT_ALIASES` + `resolveRoutingChain`). A pinned model id
+would be a single point of failure on a free tier and would go stale as the
+catalog changes; the top-ranked *panel member* would be worse still, because
+our ranking is a local text heuristic — scoring highest on it means the answer
+is well-shaped, not that the model behind it is the best synthesiser. Override
+with `JUDGE_MODEL`.
+
+### Fast mode (`mode: "fast"`)
+
+The opposite trade: one model call, no fan-out, no scoring, no synthesis. It
+targets `auto:fast`, which this router build does support — `proxy.ts`
+`isAutoModel()` accepts any `auto:<suffix>` and `GLOBAL_SORT_ALIASES` maps
+`fast|fastest|speed` onto a sort over the router's own measured throughput and
+time-to-first-byte. Using the router's live measurements beats us
+reimplementing latency tracking, because it sees every client's traffic and we
+only see ours. Caveat: `GET /v1/models` advertises only the `auto` and `fusion`
+virtual ids, so `auto:fast` cannot be feature-detected from the catalog; an
+unknown `auto:<suffix>` comes back as a 400, and `runFast` degrades once to
+plain `auto` rather than failing the question. Override with `FAST_MODEL`.
+
+The payload says `council: false` and carries no `matrix` or `criteria`, so no
+client can render a scoring table for a single answer. Context still applies
+(attachments, workspace, web); `screen` and `synthesize` are rejected with a
+400 rather than silently ignored, because both describe a panel that does not
+exist here.
+
 ### Known limitations of the scoring matrix
 
 Stated plainly, because these are real:

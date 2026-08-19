@@ -316,3 +316,88 @@ describe('the web toggle', () => {
     expect(body).not.toHaveProperty('browser');
   });
 });
+
+// ---------------------------------------------------------------------------
+// SEAM (feat/synth): judge synthesis + fast mode.
+// ---------------------------------------------------------------------------
+
+describe('the synthesis toggle', () => {
+  it('is offered in council modes and sends synthesize: true only when ticked', async () => {
+    await open();
+    expect(await page.isVisible('#synth-toggle')).toBe(true);
+
+    let sent = page.waitForRequest((req) => req.url().endsWith('/api/chat') && req.method() === 'POST');
+    await page.fill('#input', 'unticked question');
+    await page.click('#composer button[type=submit]');
+    // Off by default: the key must be absent, not `false`.
+    expect(JSON.parse((await sent).postData())).not.toHaveProperty('synthesize');
+
+    await open();
+    await page.check('#synthesize');
+    sent = page.waitForRequest((req) => req.url().endsWith('/api/chat') && req.method() === 'POST');
+    await page.fill('#input', 'ticked question');
+    await page.click('#composer button[type=submit]');
+    expect(JSON.parse((await sent).postData()).synthesize).toBe(true);
+  });
+
+  it('renders a synthesis card the user can inspect', async () => {
+    await open();
+    await page.check('#synthesize');
+    await page.fill('#input', 'what is the capital of France');
+    await page.click('#composer button[type=submit]');
+    await page.waitForSelector('.synthesis', { timeout: 30_000 });
+    const text = await page.textContent('.synthesis');
+    // Every panel model and the judge return the SAME stubbed answer, so the
+    // synthesised answer necessarily ties the winner and is kept — which is
+    // exactly the tie case, and it must say so rather than staying silent.
+    expect(text).toMatch(/Synthesis|Synthesised/i);
+    expect(text).toMatch(/Judge model:/);
+    expect(consoleErrors).toEqual([]);
+  });
+});
+
+describe('fast mode', () => {
+  it('hides the council-only affordances', async () => {
+    await open();
+    await page.click('#mode-fast');
+    const a = await affordances();
+    // No panel to screen, and nothing to synthesise from.
+    expect(a.screenVisible).toBe(false);
+    expect(await page.isVisible('#synth-toggle')).toBe(false);
+    expect(a.code).toBe(false);
+    expect(a.notes).toBe(false);
+    // Context still applies, so attachments and web stay.
+    expect(a.web).toBe(true);
+    expect(a.docAttach).toBe(true);
+    expect(a.imageAttach).toBe(true);
+  });
+
+  it('sends mode: "fast" and never a flag the server would reject', async () => {
+    await open();
+    // Tick screening in chat mode first, then switch — the flag must not leak.
+    await page.check('#screen');
+    await page.click('#mode-fast');
+    const sent = page.waitForRequest((req) => req.url().endsWith('/api/chat') && req.method() === 'POST');
+    await page.fill('#input', 'quick question');
+    await page.click('#composer button[type=submit]');
+    const body = JSON.parse((await sent).postData());
+    expect(body.mode).toBe('fast');
+    expect(body).not.toHaveProperty('screen');
+    expect(body).not.toHaveProperty('synthesize');
+  });
+
+  it('shows an answer and NO scoring matrix', async () => {
+    await open();
+    await page.click('#mode-fast');
+    await page.fill('#input', 'what is the capital of France');
+    await page.click('#composer button[type=submit]');
+    // The fast-mode note renders last, so waiting for it means the whole
+    // result event has been handled.
+    await page.waitForFunction(() => document.body.textContent.includes('Fast mode'), null, { timeout: 30_000 });
+    // The answer itself is on screen (the stub's scripted text).
+    expect(await page.textContent('.thread')).toContain('Photosynthesis');
+    // The matrix is the thing fast mode must never show.
+    expect(await page.$('.ranking:not(.provenance):not(.synthesis)')).toBeNull();
+    expect(consoleErrors).toEqual([]);
+  });
+});
