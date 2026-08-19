@@ -65,7 +65,7 @@ The combination the integrator flagged as most likely to be broken —
 correctly (notes body, then the screening card, then the scoring matrix). It
 is now asserted.
 
-CI runs `npm test` on Node 20 and 22 for every push and pull request
+CI runs `npm test` on Node 22 for every push and pull request
 (`.github/workflows/ci.yml`). Please add tests with behaviour changes —
 `tests/` mirrors `server/`, and the existing files show the patterns:
 `vi.mock` for the FreeLLMAPI client, a stubbed global `fetch` for the
@@ -93,7 +93,7 @@ add a criterion in *your* fork/copy, as the README describes.
 
 ## Style
 
-- ES modules, Node 20+, no build step, no transpiler.
+- ES modules, Node 22+, no build step, no transpiler.
 - No new runtime dependencies without a clear reason — dev dependencies
   are cheaper, runtime ones are a maintenance and supply-chain cost.
 - Comments should explain *why*, not restate the code.

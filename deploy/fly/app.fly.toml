@@ -3,6 +3,22 @@
 #   flyctl launch --config deploy/fly/app.fly.toml --no-deploy
 #   flyctl secrets set FREELLMAPI_BASE_URL=https://<freellmapi-app>.fly.dev FREELLMAPI_API_KEY=<unified-key> --app <this-app-name>
 #   flyctl deploy --config deploy/fly/app.fly.toml --app <this-app-name>
+#
+# CONVERSATION MEMORY needs a volume (feat/memory). Create it ONCE, before the
+# first deploy that carries this config, in the same region as the app:
+#   flyctl volumes create council_data --size 1 --region lhr --app <this-app-name>
+# The image runs as the unprivileged `node` user and a new Fly volume is
+# root-owned, so give it away ONCE after the first deploy:
+#   flyctl ssh console -C "chown -R node:node /data" --app <this-app-name>
+# (Skip it and the app still serves chat — it logs "DATA_DIR is not writable"
+# and runs in-memory, which is a forgetful app rather than a broken one.)
+# Without it the machine will not start (Fly refuses a [mounts] it cannot
+# satisfy). The app itself never crashes over storage: point DATA_DIR at
+# nothing and it runs in-memory, which is what local dev and CI do.
+#
+# One volume attaches to ONE machine. If you ever scale past a single machine,
+# each gets its own volume and its own conversations — this app has no
+# replication, and pretending otherwise would silently split a user's history.
 
 app = ""
 primary_region = "lhr"
@@ -11,6 +27,14 @@ primary_region = "lhr"
 
 [env]
   PORT = "4000"
+  # Where the SQLite conversation database lives. Must match the [mounts]
+  # destination below. Unset it (or leave the volume off) and the app logs
+  # IN-MEMORY mode at boot and forgets on restart.
+  DATA_DIR = "/data"
+
+[mounts]
+  source = "council_data"
+  destination = "/data"
 
 [http_service]
   internal_port = 4000

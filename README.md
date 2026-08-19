@@ -917,7 +917,7 @@ is not.
 | `mammoth` | `.docx` → raw text. Pure JS, actively maintained, the standard choice. |
 | `katex` | Math rendering, served from `/vendor/katex`. |
 
-None pulls a native binary — the image is `node:20-slim` and must stay
+None pulls a native binary — the image is `node:22-slim` and must stay
 installable with a plain `npm ci` on any platform.
 
 **Why `unpdf` for PDFs.** All three realistic options wrap Mozilla's pdf.js;
@@ -947,6 +947,7 @@ deliberate — **do not "unify" them**:
 | Kind | Events | When | Why |
 | --- | --- | --- | --- |
 | **Progress / provenance** — its own event, emitted *before* the council's `status` events | `attachments`, `vision`, `sources`, `workspace`, `rewrite-source` | as soon as the input is resolved, while the council is still running | These describe what went **into** the prompt. "Your 80-page PDF was truncated", "only 2 of 28 agents can see images", "these 4 pages were fetched" are only actionable if they arrive *before* the answer — the user can still narrow the question. |
+| **Progress / provenance** (cont.) | `memory` | before the council answers, when a conversation has history | Says how many earlier turns the panel was given and how many did not fit the history budget. Input, so it arrives early. |
 | **Structured output** — a payload on the existing `result` event | `result.code` (code mode's parsed blocks), `result.notes` (notes mode's parsed document), `result.screening`, `result.rewrite` | with the final result | This is derived **from** the winning answer, so it cannot exist until the answer does, and it belongs to the result rather than being a separate arrival. It also keeps the event vocabulary small. Screening is a *flag*, not a mode, so `result.notes` and `result.screening` can and do appear on the same payload. |
 
 The test when adding something: does it describe the **input** (own event,
@@ -969,6 +970,12 @@ reads `validated.uploadIds ?? []` and `validated.web === true`.
 `browser` (boolean) joins them: it selects the browser TRANSPORT for web
 retrieval, not a different feature, and the server ignores it unless
 `WEB_BROWSER_ENABLED=true`. See "Browser rendering" under Web access.
+
+`conversationId` (string) joins them too, and it is the one whose absence is
+load-bearing: **a request without it is byte-identical on the wire to one made
+before conversation memory existed** — no history is read, nothing is written,
+no conversation is created. `tests/memoryWireIdentity.test.js` asserts that
+against the JSON a stub router actually receives. See "Conversation memory".
 
 ## Composing context
 
@@ -1003,6 +1010,14 @@ uploaded PDF or the pages just fetched vanish with no error anywhere.
   blind at the end.
 * System prompts are **concatenated**, not replaced: "write Python" and "cite
   your sources as [Source N]" are both true at once.
+* **Reserved budgets.** One source — conversation `history` — is paid for
+  *outside* the shared pool (`reservedBudgets`, `HISTORY_BUDGET_CHARS`, default
+  6 000). It is the only contribution whose size grows with **time** rather
+  than with what the user did this turn: in the shared pool a long conversation
+  would slowly starve the attachment that *is* the question, and one big PDF
+  would erase the app's memory. Neither is acceptable, so the two never
+  compete. `history` shares `code`'s priority slot, so it renders after the
+  mode directive and before the material.
 
 `tests/contextAssembly.test.js` covers the module and
 `tests/chatContextComposition.test.js` covers the wiring — code mode +
@@ -1594,6 +1609,106 @@ calls, so it is the loosest bucket, but it is still CPU in the same process
 that serves council runs). Rewrite mode runs through `/api/chat` and draws on
 the ordinary chat rate limit; there is no bypass.
 
+## Conversation memory
+
+Conversations persist across restarts and redeploys — the one thing in this app
+that does. Full design and reasoning: **[docs/MEMORY.md](docs/MEMORY.md)**.
+
+**What every model sees.** The winner *changes between turns* — turn 1 might be
+won by agent 9, turn 2 by agent 3 — so a history replayed as ordinary
+`assistant` messages would tell 27 models "you said this" about words they
+never wrote, and models reason from (and defend) their own prior turns. Instead
+there is ONE canonical transcript, identical for every panel member and
+identical to what is on the user's screen, delivered as context and labelled:
+
+```
+Assistant (the council's answer, chosen from the panel — not necessarily yours):
+```
+
+That is the "universally synced across all the models" requirement, met without
+anyone being told they wrote something they did not.
+
+**Cost.** History is replayed to ~28 models every turn, so it is capped: 6 000
+characters ≈ 1 500 tokens, *regardless of conversation length*. Past turn ~8
+the per-turn cost is flat. Concretely — one-shot question ≈2 000 prompt tokens
+across the panel; turn 5 ≈38 000; turn 10 ≈44 000; a 10-turn conversation
+≈280 000 versus ≈20 000 for ten unrelated questions (~14×). A request with no
+`conversationId` costs exactly what it always did.
+
+**Truncation** (no summariser — that would cost another upstream call and put
+an unranked model's paraphrase into the record): each turn is capped at
+`HISTORY_MESSAGE_CHARS` (1 200), then the oldest whole turns are dropped
+newest-first with a `[… N earlier turns omitted]` marker, then a hard
+`HISTORY_MAX_TURNS` (20) cap. An agent whose context window still cannot hold
+the request fails exactly as it does today, is counted, and now shows up in
+Usage — so "model X only fails on long conversations" is visible rather than
+folklore.
+
+**Storage.** `node:sqlite` (built into Node 22 — no new dependency) on a Fly
+volume. Two modes, logged at boot:
+
+| Mode | When | Consequence |
+| --- | --- | --- |
+| `file` | `DATA_DIR` set and writable (`/data` on Fly) | Conversations survive redeploys |
+| `memory` | no `DATA_DIR`, or it is not writable | Everything works; a restart forgets |
+
+Node prints `ExperimentalWarning: SQLite is an experimental feature` at boot;
+that is Node's own notice about the built-in module, not a problem with the
+store.
+
+Migrations are versioned against `PRAGMA user_version`, additive only, and run
+in a transaction — a redeploy applies only the steps above the database's
+current version. Per turn the app stores the user message, the **winning**
+answer, and run metadata (agents responded/failed with failure codes, winning
+agent, the scoring matrix, mode flags). The losing *answers* are not stored:
+27 per turn is 50–100 kB nobody reads, and the matrix keeps the useful part.
+
+**Attachments across turns.** Uploads (TTL, in-memory) and workspaces cannot
+survive, so their content is never replayed. The transcript records that a file
+was attached — `[the user attached: spec.pdf — the file itself is no longer
+available]` — and the user re-attaches to ask about it again.
+
+### API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/conversations` | Create one (`{ title? }`) |
+| `GET /api/conversations` | List, newest-updated first, with message counts |
+| `GET /api/conversations/:id` | Conversation + messages + per-turn run metadata |
+| `PATCH /api/conversations/:id` | Rename (`{ title }`) |
+| `DELETE /api/conversations/:id` | Delete it and its messages/runs |
+| `GET /api/conversations/:id/export?format=md\|txt\|json` | Download a transcript |
+| `GET /api/usage` | Counters measured from real runs (see below) |
+
+`POST /api/chat` takes an optional `conversationId`; without one it behaves
+exactly as before. Titles are derived from the first message (60 chars, word
+boundary) — no model call, because a title is not worth a council run.
+
+### Deploying it
+
+`deploy/fly/app.fly.toml` now carries a `[mounts]` block and `DATA_DIR=/data`.
+Before the first deploy that uses it:
+
+```bash
+flyctl volumes create council_data --size 1 --region lhr --app <app>
+flyctl deploy --config deploy/fly/app.fly.toml --app <app>
+# the image runs as `node`; a new volume is root-owned, so once:
+flyctl ssh console -C "chown -R node:node /data" --app <app>
+```
+
+Skip the chown and the app still serves chat — it logs
+`DATA_DIR /data is not writable` with that command in the message, and runs
+in-memory. Fly refuses to start a machine whose `[mounts]` volume does not
+exist, so create the volume first.
+
+### Usage view
+
+The sidebar's ⋯ menu → **Usage** shows what this server actually *measured*:
+conversations, council runs, messages, agent answers and failures (by failure
+code), modes used, and per-agent wins. It shows **no quota gauge** — this app
+cannot see the FreeLLMAPI router's provider quotas, and the page says so rather
+than inventing a number.
+
 ## Tests
 
 ```bash
@@ -1611,7 +1726,11 @@ against a local fixture (a JS-rendered page and an in-page SSRF attempt), and
 `public/embed.html` in all of its deployment cases: served by the app itself,
 served from a SECOND local origin that is in `CORS_ALLOWED_ORIGINS`, and served
 from a third that is not — the blocked case asserts that the page says "CORS"
-rather than "failed".
+rather than "failed". Finally it drives
+the conversation sidebar end to end (`e2e/sidebar.e2e.js`: new chat, auto-title
+from the first message, select-and-repaint, rename, delete, a real Markdown
+download, the ⋯ menu opening the ONE settings dialog and the Usage view, and
+the mobile drawer).
 
 ```bash
 npm run test:e2e

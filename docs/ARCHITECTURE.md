@@ -608,10 +608,14 @@ To be unambiguous about the boundaries:
 - **No retries or backoff.** One attempt per model per request.
 - **No circuit breaking or health memory.** No state survives a request, so a
   model that has failed 50 consecutive times is called again on request 51.
-- **No monitoring, metrics, alerting, or structured logging.** The only log
-  line in the entire server is the `app.listen` startup message. `latencyMs`
-  is measured per agent and then discarded — it is never emitted, aggregated,
-  or persisted. There is no `/metrics`, no tracing, no error reporting sink.
+- **No monitoring, metrics, alerting, or structured logging.** Beyond the
+  `app.listen` startup message and the store's boot line, nothing is logged.
+  `latencyMs` is measured per agent and then discarded. There is no `/metrics`,
+  no tracing, no error reporting sink. Conversation memory does now persist
+  per-turn run metadata (which agents answered/failed and why, the winning
+  agent, the scoring matrix) and `/api/usage` aggregates it — but that is a
+  product feature over stored conversations, not telemetry, and it exists only
+  for turns that belonged to a conversation.
 - **No auth or per-user quotas on `/api/chat`.** It is an unauthenticated
   endpoint that spends shared free-tier quota. There is now a per-IP fixed
   window limiter (§2) and a `MAX_MESSAGE_CHARS` body cap, which blunt the
@@ -626,7 +630,7 @@ To be unambiguous about the boundaries:
   Cancelling would mean threading an `AbortSignal` through `runCouncil`.
 - **No end-to-end coverage.** Unit tests exist (`tests/`, run by `vitest` via
   `npm test`, alongside the generator's `--self-test` fixtures) and
-  `.github/workflows/ci.yml` runs them on Node 20 and 22. Nothing exercises
+  `.github/workflows/ci.yml` runs them on Node 22. Nothing exercises
   the HTTP/SSE layer, the fan-out against a live router, or the browser client.
 
 Health checking is split in two, and the distinction matters.
@@ -706,6 +710,10 @@ Two operational implications of a volume-backed app on Fly:
 ```toml
 [env]
   PORT = "4000"
+  DATA_DIR = "/data"        # conversation memory (SQLite) lives here
+[mounts]
+  source = "council_data"   # flyctl volumes create council_data --size 1
+  destination = "/data"
 [http_service]
   internal_port = 4000
   force_https = true
@@ -718,13 +726,26 @@ Two operational implications of a volume-backed app on Fly:
   cpus = 1
 ```
 
-Built from the repo-root `Dockerfile`: `node:20-slim`, `NODE_ENV=production`,
+Built from the repo-root `Dockerfile`: `node:22-slim`, `NODE_ENV=production`,
 `npm ci --omit=dev` against the committed lockfile, then `COPY server public
 scripts` only — never `COPY . .` — with a `.dockerignore` excluding `.env*`
 (bar the example), keys, and `node_modules`. A local env file therefore cannot
 be baked into the image, and the build context cannot overwrite the installed
 dependencies. The image runs as the unprivileged `node` user. `EXPOSE 4000`
 matches `internal_port`, and `CMD ["node", "server/index.js"]`.
+
+The `[mounts]` volume is the ONLY durable state this app has: conversations,
+their messages and their per-turn run metadata, in `${DATA_DIR}/council.db`
+(`node:sqlite`, hence Node >= 22 and no new dependency). Uploads, workspaces
+and skills remain deliberately in-memory. The volume must exist before the
+first deploy that carries this config — Fly will not start a machine whose
+mount it cannot satisfy — and because the image runs as `node` while a fresh
+volume is root-owned, it needs a one-time
+`flyctl ssh console -C "chown -R node:node /data"`. Without a writable
+`DATA_DIR` the app does not fail: it logs the problem, the fix, and
+"IN-MEMORY mode", and forgets conversations on restart. One volume binds to one
+machine, so scaling past a single machine would split a user's history —
+this app has no replication. Design: docs/MEMORY.md.
 
 The image also declares a `HEALTHCHECK`, which probes `/api/live` — liveness
 only, deliberately not `/api/health`. See the end of §4 for why: Docker
@@ -813,7 +834,10 @@ scoring rubric should be designed together, not independently.
 ```
 
 A second system message, inserted between the system prompt and the user turn.
-This is the RAG seam. The README is explicit that retrieval happens *before*
+This is the RAG seam — and, since feat/memory, the CONVERSATION-HISTORY seam
+too: the transcript rides here rather than as replayed `assistant` turns,
+because the council's winner changes between turns and impersonating 27 models
+would corrupt the ranking (docs/MEMORY.md §1). The README is explicit that retrieval happens *before*
 the call, not inside it — `council.js` performs no fetching, has no knowledge
 of any data source, and stays domain-free.
 
@@ -985,7 +1009,7 @@ no build step, no framework, no npm frontend dependency.
   size cap exist, but there is still no auth, and a disconnecting client stops
   the stream without cancelling the upstream fan-out it already paid for.
 - **Testing stops at the unit boundary.** `scoring.js`, `council.js`, the rate
-  limiter, and request validation have unit tests, run in CI on Node 20 and 22.
+  limiter, and request validation have unit tests, run in CI on Node 22.
   Nothing covers the HTTP/SSE layer or a real fan-out, so a regression in
   streaming or in the router call itself would not be caught.
 - **This is an engine, not a product.** It needs a domain layered on top —

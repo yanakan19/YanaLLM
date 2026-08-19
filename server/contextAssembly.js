@@ -56,8 +56,15 @@ export const SOURCE_PRIORITY = ['code', 'attachments', 'workspace', 'web'];
  * `code` and `notes` are mutually exclusive on the wire (one `mode` per
  * request), so sharing a slot never actually arbitrates between them; the
  * stable sort keeps call order if they ever did meet.
+ *
+ * `history` (conversation memory) shares the slot for the same reason: it is
+ * the FRAME the answer is written in — "here is the conversation so far" — not
+ * material about this question. It also never actually competes for the shared
+ * budget, because it is passed with a `reservedBudgets` entry (below); its
+ * slot therefore only decides WHERE it appears: after the mode directive and
+ * before the evidence.
  */
-export const PRIORITY_ALIASES = Object.freeze({ notes: 'code' });
+export const PRIORITY_ALIASES = Object.freeze({ notes: 'code', history: 'code' });
 
 function priorityOf(source) {
   const i = SOURCE_PRIORITY.indexOf(PRIORITY_ALIASES[source] ?? source);
@@ -100,10 +107,21 @@ const TRUNCATION_MARKER = '\n\n[… truncated to fit the shared context budget]'
 /**
  * @param {Array<{source: string, systemPrompt?: string, extraContext?: string}>} contributions
  *   Falsy entries are ignored, so a caller can pass `cond && {...}` inline.
- * @param {{budgetChars?: number}} [options]
+ * @param {{budgetChars?: number, reservedBudgets?: Record<string, number>}} [options]
+ *   `reservedBudgets` names sources that are paid for OUTSIDE the shared
+ *   `budgetChars` pool and truncated against their own allowance instead.
+ *   Exactly one source uses it today — `history` — and the reason is that it
+ *   is the only contribution whose size grows with TIME rather than with what
+ *   the user did this turn. In the shared pool a long conversation would
+ *   slowly starve the attachment that IS the question, with no visible cause;
+ *   and conversely one big PDF would erase the app's memory. Neither is
+ *   acceptable, so the two are simply not made to compete.
  * @returns {{systemPrompt: string|undefined, extraContext: string|undefined, budget: object}}
  */
-export function assembleCouncilContext(contributions, { budgetChars = CONTEXT_BUDGET_CHARS } = {}) {
+export function assembleCouncilContext(
+  contributions,
+  { budgetChars = CONTEXT_BUDGET_CHARS, reservedBudgets = {} } = {},
+) {
   const active = (contributions ?? [])
     .filter((c) => c && (c.systemPrompt || c.extraContext))
     .map((c, i) => ({ ...c, i }))
@@ -124,19 +142,32 @@ export function assembleCouncilContext(contributions, { budgetChars = CONTEXT_BU
   const sections = [];
 
   if (withContext.length > 0) {
+    // RESERVED sources (conversation history) are budgeted on their own and
+    // are invisible to the arithmetic below — they neither take from the
+    // shared pool nor shrink when the pool is crowded. See the option's doc
+    // comment for why history in particular must work this way.
+    const isReserved = (c) => Object.hasOwn(reservedBudgets, c.source);
+    const shared = withContext.filter((c) => !isReserved(c));
+
     // Fair share first, so a single huge source can never starve a small one
     // out of the prompt entirely; then the leftover is offered to each source
     // in priority order until it runs out.
-    const fairShare = Math.floor(budgetChars / withContext.length);
-    const allowances = withContext.map((c) => Math.min(c.extraContext.length, fairShare));
-    let leftover = budgetChars - allowances.reduce((a, b) => a + b, 0);
-    for (let i = 0; i < withContext.length && leftover > 0; i += 1) {
-      const want = withContext[i].extraContext.length - allowances[i];
+    const fairShare = shared.length ? Math.floor(budgetChars / shared.length) : 0;
+    const sharedAllowances = shared.map((c) => Math.min(c.extraContext.length, fairShare));
+    let leftover = budgetChars - sharedAllowances.reduce((a, b) => a + b, 0);
+    for (let i = 0; i < shared.length && leftover > 0; i += 1) {
+      const want = shared[i].extraContext.length - sharedAllowances[i];
       if (want <= 0) continue;
       const give = Math.min(want, leftover);
-      allowances[i] += give;
+      sharedAllowances[i] += give;
       leftover -= give;
     }
+    const allowanceFor = new Map();
+    shared.forEach((c, i) => allowanceFor.set(c, sharedAllowances[i]));
+    for (const c of withContext) {
+      if (isReserved(c)) allowanceFor.set(c, Math.min(c.extraContext.length, reservedBudgets[c.source]));
+    }
+    const allowances = withContext.map((c) => allowanceFor.get(c));
 
     withContext.forEach((c, i) => {
       const full = c.extraContext;
@@ -154,6 +185,7 @@ export function assembleCouncilContext(contributions, { budgetChars = CONTEXT_BU
       }
       sections.push({
         source: c.source,
+        ...(isReserved(c) ? { reserved: true, budgetChars: reservedBudgets[c.source] } : {}),
         chars: full.length,
         includedChars: truncated ? allowance : full.length,
         truncated,

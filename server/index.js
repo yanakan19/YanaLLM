@@ -51,6 +51,17 @@ import {
   MAX_IMAGES_PER_MESSAGE,
   ALLOWED_IMAGE_MIME_TYPES,
 } from './vision.js';
+// SEAM (feat/memory): conversation persistence. Everything it adds is opt-in
+// per request — a body with no `conversationId` takes none of these paths and
+// the bytes on the wire to the router are unchanged.
+import { createConversationStore, deriveTitle } from './store/conversations.js';
+import {
+  buildHistoryContribution,
+  HISTORY_BUDGET_CHARS,
+  HISTORY_MAX_TURNS,
+  HISTORY_MESSAGE_CHARS,
+} from './history.js';
+import { exportConversation, exportFilename, exportMimeType, EXPORT_FORMATS } from './conversationExport.js';
 import { createUploadStore, UPLOAD_TTL_MS } from './uploadStore.js';
 import { extractText, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from './fileExtract.js';
 import { buildAttachmentContext, MAX_ATTACHMENT_PROMPT_CHARS } from './promptAttachments.js';
@@ -116,6 +127,14 @@ const ingestLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: I
 // MAX_SCREEN_CHARS of text hashed through seven signals is not free.
 const SCREEN_RATE_LIMIT_MAX = Number(process.env.SCREEN_RATE_LIMIT_MAX) || 60;
 const screenLimiter = createRateLimiter({ windowMs: RATE_LIMIT_WINDOW_MS, max: SCREEN_RATE_LIMIT_MAX });
+// Conversation CRUD costs one small SQLite statement, not 28 model calls, and
+// the sidebar polls it on every navigation — so it gets a loose bucket of its
+// own rather than sharing chat's ten-per-minute.
+const CONVERSATION_RATE_LIMIT_MAX = Number(process.env.CONVERSATION_RATE_LIMIT_MAX) || 120;
+const conversationLimiter = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: CONVERSATION_RATE_LIMIT_MAX,
+});
 const MAX_SCREEN_CHARS = Number(process.env.MAX_SCREEN_CHARS) || MAX_REWRITE_CHARS;
 
 /**
@@ -129,7 +148,15 @@ const MAX_SCREEN_CHARS = Number(process.env.MAX_SCREEN_CHARS) || MAX_REWRITE_CHA
  * surfaces much later as an unrelated flake. If you add a limiter, add it here.
  */
 export function resetRateLimiters() {
-  for (const limiter of [chatLimiter, imageLimiter, uploadLimiter, skillLimiter, ingestLimiter, screenLimiter]) {
+  for (const limiter of [
+    chatLimiter,
+    imageLimiter,
+    uploadLimiter,
+    skillLimiter,
+    ingestLimiter,
+    screenLimiter,
+    conversationLimiter,
+  ]) {
     limiter.reset?.();
   }
 }
@@ -137,6 +164,14 @@ export function resetRateLimiters() {
 // Extracted text lives here, in memory, until its TTL elapses. See
 // server/uploadStore.js for why nothing is written to disk.
 export const uploadStore = createUploadStore();
+
+// SEAM (feat/memory). Conversations are the ONE thing in this app that is
+// meant to survive a redeploy, which is why this is SQLite on a volume while
+// uploads/workspaces above are deliberately in-memory. Opening it never
+// throws: with no DATA_DIR it degrades to an in-process database, and on a
+// Node without node:sqlite it degrades to "disabled" and the app runs exactly
+// as it did before this feature. See server/store/db.js and docs/MEMORY.md §8.
+export const conversationStore = createConversationStore();
 
 // multer with memoryStorage: files land in Buffers we extract from and drop,
 // never in a temp directory. The byte cap is enforced by multer as the parts
@@ -376,6 +411,18 @@ app.get(
         extraModelCallsPerQuestion: 1,
       },
       fastMode: { enabled: true, model: FAST_MODEL },
+      // Conversation memory. `persistent` is the honest bit: in-memory mode
+      // works identically until the process restarts, and the UI says so
+      // rather than promising durability it does not have.
+      memory: {
+        enabled: true,
+        storageMode: conversationStore.mode,
+        persistent: conversationStore.mode === 'file',
+        historyBudgetChars: HISTORY_BUDGET_CHARS,
+        historyMessageChars: HISTORY_MESSAGE_CHARS,
+        maxTurns: HISTORY_MAX_TURNS,
+        exportFormats: EXPORT_FORMATS,
+      },
       workspacesEnabled: true,
       // MERGE NOTE: feat/workspace called this `maxUploadBytes`, which is
       // already taken by feat/files' per-DOCUMENT cap above and means something
@@ -535,6 +582,94 @@ app.delete('/api/uploads/:id', (req, res) => {
     return res.status(404).json({ error: 'unknown_upload', message: `No upload ${req.params.id}.` });
   }
   res.status(204).end();
+});
+
+// ---------------------------------------------------------------------------
+// Conversations (feat/memory)
+//
+// Unlike uploads and workspaces above, THIS is persistent: SQLite on a Fly
+// volume when one is mounted. See docs/MEMORY.md. Every route degrades to one
+// honest 503 when the store is unavailable rather than pretending to save.
+// ---------------------------------------------------------------------------
+
+app.get('/api/conversations', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'conversation requests')) return;
+  res.json({
+    // Always true: with Node >= 22 a booted app always has a store. Kept on
+    // the wire because the client uses it to decide whether to offer the
+    // sidebar at all, and a future deployment may switch it off.
+    enabled: true,
+    storage: { mode: conversationStore.mode, persistent: conversationStore.mode === 'file' },
+    conversations: conversationStore.list(),
+  });
+});
+
+app.post('/api/conversations', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'conversation requests')) return;
+  const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : 'New chat';
+  const { conversation } = conversationStore.create({ title });
+  res.status(201).json({ ok: true, conversation });
+});
+
+app.get('/api/conversations/:id', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'conversation requests')) return;
+  const conversation = conversationStore.get(req.params.id);
+  if (!conversation) return res.status(404).json({ error: 'unknown_conversation', message: 'No such conversation.' });
+  res.json({ ok: true, conversation });
+});
+
+app.patch('/api/conversations/:id', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'conversation requests')) return;
+  const title = req.body?.title;
+  if (typeof title !== 'string' || !title.trim()) {
+    return res.status(400).json({ error: 'invalid_title', message: 'title must be a non-empty string.' });
+  }
+  const result = conversationStore.rename(req.params.id, title);
+  if (!result.ok) return res.status(404).json({ error: 'unknown_conversation', message: 'No such conversation.' });
+  res.json({ ok: true, title: result.title });
+});
+
+app.delete('/api/conversations/:id', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'conversation requests')) return;
+  const result = conversationStore.remove(req.params.id);
+  if (!result.ok) return res.status(404).json({ error: 'unknown_conversation', message: 'No such conversation.' });
+  res.status(204).end();
+});
+
+// Export. Server-side so a conversation can leave this app without the UI —
+// the browser uses the same endpoint and downloads the response, rather than
+// re-implementing the formatting and drifting from it.
+app.get('/api/conversations/:id/export', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'conversation requests')) return;
+  const format = String(req.query.format ?? 'md').toLowerCase();
+  if (!EXPORT_FORMATS.includes(format)) {
+    return res.status(400).json({
+      error: 'unsupported_format',
+      message: `format must be one of: ${EXPORT_FORMATS.join(', ')}.`,
+      supportedFormats: EXPORT_FORMATS,
+    });
+  }
+  const conversation = conversationStore.get(req.params.id);
+  if (!conversation) return res.status(404).json({ error: 'unknown_conversation', message: 'No such conversation.' });
+  const body = exportConversation(conversation, format);
+  res.setHeader('Content-Type', exportMimeType(format));
+  res.setHeader('Content-Disposition', `attachment; filename="${exportFilename(conversation, format)}"`);
+  res.send(body);
+});
+
+// Usage. Everything here is MEASURED from runs this app performed. It says
+// nothing about the router's quotas, because this app cannot see them — the
+// page states that rather than drawing a gauge out of nothing.
+app.get('/api/usage', (req, res) => {
+  if (limited(conversationLimiter, req, res, 'usage requests')) return;
+  res.json({
+    ...conversationStore.usage(),
+    // Not decoration and not removable: the honest boundary of this page.
+    quotaVisible: false,
+    quotaNote:
+      'This app cannot see your FreeLLMAPI router’s provider quotas, so none are shown. ' +
+      'Everything below is counted from council runs this server performed.',
+  });
 });
 
 /**
@@ -872,6 +1007,26 @@ export function validateChatRequest(body) {
     normalisedSkillIds = [...new Set(skillIds)];
   }
 
+  // --- conversation memory -------------------------------------------------
+  // Absent-key, and load-bearing: a request WITHOUT `conversationId` must be
+  // byte-identical to one made before this feature existed — no history is
+  // read, nothing is written, no conversation is created. That is what keeps
+  // the standalone client, the API and every existing test unchanged.
+  const { conversationId } = body;
+  if (conversationId !== undefined && conversationId !== null) {
+    if (typeof conversationId !== 'string' || !conversationId.trim() || conversationId.length > 128) {
+      return {
+        error: {
+          status: 400,
+          body: {
+            error: 'invalid_conversation_id',
+            message: 'conversationId must be a non-empty string of at most 128 characters.',
+          },
+        },
+      };
+    }
+  }
+
   // --- assemble (absent-key: only supplied/activated fields appear) --------
   return {
     // An image with no text is a legitimate question; substitute a prompt so
@@ -890,6 +1045,9 @@ export function validateChatRequest(body) {
     ...(browser === undefined ? {} : { browser }),
     ...(workspaceId === undefined ? {} : { workspaceId: workspaceId.trim() }),
     ...(normalisedSkillIds === undefined ? {} : { skillIds: normalisedSkillIds }),
+    ...(conversationId === undefined || conversationId === null
+      ? {}
+      : { conversationId: conversationId.trim() }),
   };
 }
 
@@ -1269,6 +1427,27 @@ app.post(
       wantsWeb && 'web',
       (validated.workspaceId || validated.skillIds?.length) && 'workspace',
     ]);
+    // SEAM (feat/memory): the conversation is resolved BEFORE the stream opens,
+    // so an unknown id is a clean 400 rather than a mid-stream surprise. An
+    // absent id skips all of this and leaves `history` empty.
+    const conversationId = validated.conversationId ?? null;
+    let historyMessages = [];
+    let turnIndex = 0;
+    if (conversationId) {
+      const existing = conversationStore.get(conversationId, { includeRuns: false });
+      if (!existing) {
+        return res.status(404).json({
+          error: 'unknown_conversation',
+          message: `No conversation ${conversationId}. Create one with POST /api/conversations, or send without a conversationId.`,
+        });
+      }
+      historyMessages = conversationStore.history(conversationId, { maxTurns: HISTORY_MAX_TURNS });
+      turnIndex = conversationStore.nextTurn(conversationId);
+    }
+    // The canonical shared transcript every agent will see. Its budget is
+    // RESERVED (see server/history.js), so it does not enter the split above.
+    const history = buildHistoryContribution(historyMessages);
+
     const attachments = buildAttachmentContext(isRewrite ? [] : attachedFiles, {
       budgetChars: Math.min(MAX_ATTACHMENT_PROMPT_CHARS, contextShares.attachments ?? MAX_ATTACHMENT_PROMPT_CHARS),
     });
@@ -1421,6 +1600,9 @@ app.post(
       // web would silently keep only whichever spread came last. See
       // server/contextAssembly.js for the ordering and budget rules.
       const context = assembleCouncilContext([
+        // SEAM (feat/memory): history is a contribution like any other, so it
+        // can never silently displace an attachment — and vice versa.
+        history.contribution,
         isCode && {
           source: 'code',
           systemPrompt: buildCodeSystemPrompt(validated.language),
@@ -1445,16 +1627,110 @@ app.post(
           systemPrompt: webContext.systemPrompt,
           extraContext: webContext.extraContext,
         },
-      ]);
+      ], { reservedBudgets: { history: HISTORY_BUDGET_CHARS } });
+
+      // Pre-`status` provenance event — see the SSE EVENT TAXONOMY note above.
+      // It describes an INPUT ("this answer was written with N earlier turns in
+      // front of the panel, M of them dropped"), so it goes out early.
+      if (history.contribution) {
+        send({ type: 'memory', conversationId, turn: turnIndex, ...history.meta });
+      }
 
       const councilQuestion = isRewrite
         ? buildRewriteQuestion(rewriteSource, validated.message)
         : validated.message;
 
+      // MERGE NOTE (feat/synth + feat/memory). Persistence lives in ONE
+      // closure called from BOTH exits of this route — the fast-mode early
+      // return below and the council path at the bottom. It used to be a
+      // block at the bottom only, which the fast-mode `return` jumped clean
+      // over: a fast turn inside a remembered conversation wrote nothing,
+      // leaving a hole in the transcript and a turnIndex that skipped a
+      // number. See the `fast mode inside a conversation` tests.
+      //
+      // `content` is passed in rather than read off `result` because the two
+      // callers disagree about where the answer lives: the council path must
+      // persist synth's `finalContent` (the judge's answer when it replaced
+      // the winner), NOT `result.winner.content`, or the transcript the next
+      // turn replays would be a different answer from the one the user read.
+      const persistTurn = ({ result, content }) => {
+        if (!conversationId) return;
+        try {
+          conversationStore.appendMessage({
+            conversationId,
+            turn: turnIndex,
+            role: 'user',
+            content: validated.message,
+            // Recorded, not replayed: the extracted text is gone with the
+            // upload TTL, but the models are told the file existed. §7.
+            ...(attachedFiles.length
+              ? { meta: { attachments: attachedFiles.map((f) => f.name).filter(Boolean) } }
+              : {}),
+          });
+          if (result.ok) {
+            conversationStore.appendMessage({
+              conversationId,
+              turn: turnIndex,
+              role: 'assistant',
+              content,
+              meta: {
+                // Fast mode has no panel, so there is no agent number to
+                // record; absent-key rather than a lying zero.
+                ...(result.winner?.agentNumber === undefined
+                  ? {}
+                  : { agentNumber: result.winner.agentNumber }),
+                // Says WHERE this text came from, so a transcript read back
+                // later is not ambiguous about whether the judge wrote it.
+                ...(result.synthesis?.used ? { synthesised: true } : {}),
+                ...(result.council === false ? { council: false } : {}),
+              },
+            });
+          }
+          conversationStore.recordRun({
+            conversationId,
+            turn: turnIndex,
+            mode: validated.mode ?? 'chat',
+            ok: Boolean(result.ok),
+            result,
+            flags: {
+              ...(validated.language ? { language: validated.language } : {}),
+              ...(validated.notesFormat ? { notesFormat: validated.notesFormat } : {}),
+              ...(wantsScreen ? { screen: true } : {}),
+              ...(wantsWeb ? { web: true } : {}),
+              ...(images.length ? { images: images.length } : {}),
+              ...(attachedFiles.length ? { attachments: attachedFiles.length } : {}),
+              ...(validated.workspaceId ? { workspace: true } : {}),
+              ...(validated.skillIds?.length ? { skills: validated.skillIds.length } : {}),
+              ...(history.meta.includedTurns ? { historyTurns: history.meta.includedTurns } : {}),
+              // The +1 judge call is a real cost on the same quota the panel
+              // spends, so /api/usage must be able to see it.
+              ...(result.synthesis ? { synthesis: Boolean(result.synthesis.used) } : {}),
+            },
+          });
+          // First message in a fresh conversation names it. Derived from the
+          // text, never a model call — see docs/MEMORY.md §9.
+          if (turnIndex === 0) {
+            const conv = conversationStore.get(conversationId, { includeRuns: false });
+            if (conv && (!conv.title || conv.title === 'New chat')) {
+              conversationStore.rename(conversationId, deriveTitle(validated.message));
+            }
+          }
+        } catch (err) {
+          console.error('[memory] failed to persist turn:', err);
+        }
+      };
+
       // SEAM (feat/synth). Fast mode short-circuits the whole council: one
       // call, no fan-out, no scoring, no synthesis. The assembled `context`
       // still applies, so attachments/workspace/web behave the same — fast
       // mode trades the panel for speed, not the grounding.
+      //
+      // MERGE NOTE (feat/memory): it does NOT short-circuit memory. A fast
+      // turn is still a turn the user had, it already read the conversation's
+      // history above (the same reserved-budget contribution the council
+      // gets), and the next turn must be able to see it. So it persists
+      // through the same path, with `mode: 'fast'` on the run row and no
+      // matrix — recordRun already tolerates a result with no panel.
       if (validated.mode === 'fast') {
         const fast = await runFast({
           question: councilQuestion,
@@ -1464,6 +1740,7 @@ app.post(
           extraContext: context.extraContext,
           onEvent: send,
         });
+        persistTurn({ result: fast, content: fast.ok ? fast.winner.content : null });
         send({ type: 'result', result: fast });
         return;
       }
@@ -1619,6 +1896,16 @@ app.post(
           shortSample: before.wordCount < MEANINGFUL_SOURCE_WORDS,
         };
       }
+
+      // SEAM (feat/memory): persist AFTER the run, and never let a storage
+      // failure cost the user an answer they already waited for — the result
+      // event goes out either way.
+      //
+      // MERGE NOTE (feat/synth): `finalContent`, not `result.winner.content`.
+      // When the judge's synthesis replaced the winner, THAT is the text the
+      // user read, so that is the text the transcript must hold — otherwise
+      // the next turn's history would quote an answer nobody was ever shown.
+      persistTurn({ result, content: finalContent });
 
       send({ type: 'result', result });
     } catch (err) {
