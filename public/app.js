@@ -28,6 +28,8 @@ const docError = document.getElementById('file-attach-error');
 const dropOverlay = document.getElementById('drop-overlay');
 const webToggle = document.getElementById('web-toggle');
 const webCheckbox = document.getElementById('web');
+const screenToggle = document.getElementById('screen-toggle');
+const screenCheckbox = document.getElementById('screen');
 
 // A council run is one fan-out to every agent, so let only one be in flight
 // at a time — otherwise an impatient double-click burns free-tier quota and
@@ -35,8 +37,15 @@ const webCheckbox = document.getElementById('web');
 // server-side, so the same guard matters more there, not less.
 let busy = false;
 let mode = 'chat';
-const PLACEHOLDERS = { chat: 'Ask something…', image: 'Describe an image… (or type /image … in either mode)' };
-let maxChars = { chat: 4000, image: 1000 };
+const PLACEHOLDERS = {
+  chat: 'Ask something…',
+  image: 'Describe an image… (or type /image … in either mode)',
+  rewrite: 'Paste the prose to rewrite — or attach a file and add an instruction…',
+};
+let maxChars = { chat: 4000, image: 1000, rewrite: 4000 };
+
+/** The modes that run a council fan-out (as opposed to the image generator). */
+const COUNCIL_MODES = new Set(['chat', 'rewrite']);
 
 function setMode(next) {
   mode = next;
@@ -50,16 +59,33 @@ function setMode(next) {
   // (feat/code). setMode is the single writer for placeholder/maxLength so
   // they cannot clobber each other; code mode only exists inside Council mode,
   // so its row is hidden (and its flag ignored) while Image mode is selected.
+  //
+  // feat/aidetect adds a THIRD mode (rewrite) and a screening checkbox to the
+  // same row. Same rule: setMode is the only writer. Rewrite is a council mode
+  // that rewrites prose rather than answering a question, so code mode and web
+  // access (both about how to ANSWER) are hidden inside it, while attachments
+  // stay — an attached document is the thing being rewritten.
   const codeOn = next === 'chat' && codeModeToggle?.checked;
   input.placeholder = codeOn ? 'Describe the code you need…' : PLACEHOLDERS[next];
   input.maxLength = maxChars[next];
-  if (codeRow) codeRow.hidden = next !== 'chat';
+  if (codeRow) codeRow.hidden = !COUNCIL_MODES.has(next);
   // Attaching an image to look at only makes sense for the council; the image
   // generator takes a prompt.
   if (attachButton) attachButton.hidden = next !== 'chat';
   if (attachmentBar && next !== 'chat') attachmentBar.hidden = true;
   if (webToggle && webToggle.dataset.enabled === '1') webToggle.hidden = next !== 'chat';
   if (codeLanguageSelect) codeLanguageSelect.disabled = !codeOn;
+  // The code-mode checkbox itself is chat-only; rewrite mode has no code in it.
+  if (codeModeToggle?.parentElement) codeModeToggle.parentElement.hidden = next !== 'chat';
+  if (codeLanguageSelect) codeLanguageSelect.hidden = next !== 'chat';
+  if (screenToggle && screenToggle.dataset.enabled === '1') {
+    screenToggle.hidden = !COUNCIL_MODES.has(next);
+    // Rewrite always screens (the server forces it), so the checkbox is shown
+    // ticked and disabled rather than looking like an ignored choice.
+    const forced = next === 'rewrite';
+    screenCheckbox.disabled = forced;
+    if (forced) screenCheckbox.checked = true;
+  }
 }
 
 // The language picker is meaningless outside code mode, and the server rejects
@@ -400,6 +426,171 @@ function escapeAttr(s) {
   return String(s).replace(/"/g, '&quot;');
 }
 
+/* ------------------------------------------------- AI-writing screening */
+//
+// Everything below is built with DOM calls rather than innerHTML: the quoted
+// contexts come straight out of a model's answer.
+//
+// The design rule here is that the NUMBER IS NEVER THE HEADLINE ON ITS OWN.
+// A percentage with no explanation reads as a verdict, and this is a bundle of
+// regexes and a compression ratio — so the band, the caveat and the list of
+// phrases that actually tripped it are rendered alongside it, always.
+
+/** A compact "N% — Band" pill plus the standing caveat. */
+function screeningHeadline(screening) {
+  const row = document.createElement('div');
+  row.className = 'screen-headline';
+
+  const pill = document.createElement('span');
+  pill.className = 'screen-pill';
+  pill.textContent = `${screening.humanConfidencePct}%`;
+  pill.title = 'Human-writing confidence from this app\'s own heuristic.';
+  row.appendChild(pill);
+
+  const band = document.createElement('span');
+  band.className = 'screen-band';
+  band.textContent = `${screening.band} AI-signal`;
+  row.appendChild(band);
+
+  if (screening.needsReview) {
+    const flag = document.createElement('span');
+    flag.className = 'screen-review';
+    flag.textContent = 'review recommended';
+    flag.title = 'At least one exact, documented AI-writing marker was found, whatever the number says.';
+    row.appendChild(flag);
+  }
+  return row;
+}
+
+const SCREEN_CAVEAT =
+  'This is a heuristic, not a verdict: it counts documented formulaic phrasings and measures ' +
+  'sentence rhythm. Formal, technical and non-native English writing score low for reasons that ' +
+  'have nothing to do with who wrote them. It is not evidence of authorship, and it predicts ' +
+  'nothing about what any other detection tool would say.';
+
+function screeningCaveat() {
+  const p = document.createElement('p');
+  p.className = 'screen-caveat';
+  p.textContent = SCREEN_CAVEAT;
+  return p;
+}
+
+/** The list of specific phrases/patterns/metrics that fired — the useful part. */
+function signalList(signals) {
+  const ul = document.createElement('ul');
+  ul.className = 'screen-signals';
+  if (signals.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'screen-none';
+    li.textContent = 'Nothing on the checklist fired.';
+    ul.appendChild(li);
+    return ul;
+  }
+  for (const s of signals) {
+    const li = document.createElement('li');
+    const label = document.createElement('span');
+    label.className = 'sig-label';
+    label.textContent = s.count > 1 ? `${s.label} ×${s.count}` : s.label;
+    li.appendChild(label);
+
+    const stage = document.createElement('span');
+    stage.className = 'sig-stage';
+    stage.textContent = ` stage ${s.stage}`;
+    li.appendChild(stage);
+
+    for (const ctx of s.contexts.slice(0, 3)) {
+      const q = document.createElement('div');
+      q.className = 'sig-context';
+      q.textContent = ctx;
+      li.appendChild(q);
+    }
+    ul.appendChild(li);
+  }
+  return ul;
+}
+
+/** Screening of the winning answer, plus the per-agent column. */
+function addScreening(screening) {
+  const details = document.createElement('details');
+  details.className = 'ranking screening';
+  const summary = document.createElement('summary');
+  summary.textContent =
+    `Writing screen — ${screening.humanConfidencePct}% human-writing confidence ` +
+    `(${screening.band} AI-signal, ${screening.signals.length} signal${screening.signals.length === 1 ? '' : 's'} fired)`;
+  details.appendChild(summary);
+
+  details.appendChild(screeningHeadline(screening));
+  details.appendChild(screeningCaveat());
+  details.appendChild(signalList(screening.signals));
+
+  if (screening.panel?.length > 1) {
+    const p = document.createElement('p');
+    p.className = 'screen-panel';
+    p.textContent =
+      'Every panel answer, ranked: ' +
+      screening.panel.map((a) => `#${a.rank} agent ${a.agentNumber} ${a.humanConfidencePct}%`).join(' · ');
+    details.appendChild(p);
+  }
+
+  thread.appendChild(details);
+  thread.scrollTop = thread.scrollHeight;
+}
+
+/** Rewrite mode's before/after, opened by default — it is the whole point. */
+function addRewriteReport(rw) {
+  const details = document.createElement('details');
+  details.className = 'ranking rewrite-report';
+  details.open = true;
+  const summary = document.createElement('summary');
+  const sign = rw.deltaPct > 0 ? '+' : '';
+  summary.textContent =
+    `Rewrite — ${rw.before.humanConfidencePct}% → ${rw.after.humanConfidencePct}% ` +
+    `(${sign}${rw.deltaPct} on this app's own screen)`;
+  details.appendChild(summary);
+
+  const caveat = screeningCaveat();
+  details.appendChild(caveat);
+
+  if (rw.shortSample) {
+    const note = document.createElement('p');
+    note.className = 'screen-caveat';
+    note.textContent =
+      'The source was short, so the statistical stage declined to score it and these two numbers are ' +
+      'mostly noise. The list of phrases below is still meaningful.';
+    details.appendChild(note);
+  }
+  if (rw.truncated) {
+    const note = document.createElement('p');
+    note.className = 'screen-caveat';
+    note.textContent = `Only the first ${rw.sourceChars.toLocaleString()} characters were rewritten.`;
+    details.appendChild(note);
+  }
+
+  for (const [title, side] of [['Before', rw.before], ['After', rw.after]]) {
+    const h = document.createElement('div');
+    h.className = 'rewrite-side';
+    h.textContent = `${title}: ${side.humanConfidencePct}% — ${side.band} AI-signal`;
+    details.appendChild(h);
+    details.appendChild(signalList(side.signals));
+  }
+
+  thread.appendChild(details);
+  thread.scrollTop = thread.scrollHeight;
+}
+
+/** Pre-`status` provenance: what is about to be rewritten, and from where. */
+function addRewriteSource(evt) {
+  const bits = [
+    evt.origin === 'attachments'
+      ? `Rewriting ${evt.files?.join(', ') ?? 'the attached file(s)'}`
+      : 'Rewriting the text you pasted',
+    `${evt.chars.toLocaleString()} characters`,
+  ];
+  if (evt.truncated) bits.push(`truncated to the first ${evt.maxChars.toLocaleString()}`);
+  if (evt.shortSample) bits.push('short sample — the before/after numbers will be noisy');
+  addNote(`${bits.join(' · ')}.`);
+}
+
 function addImageCard(dataUrl, prompt, { mimeType = 'image/png', bytes = 0 } = {}) {
   const ext = (mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
   const meta = `${mimeType} · ${Math.round(bytes / 1024)} KB`;
@@ -689,7 +880,8 @@ composer.addEventListener('submit', async (e) => {
   // Staged images and uploaded documents are Council-mode affordances — the
   // image GENERATOR takes a prompt, not references — so both are ignored (and
   // left staged) when this turn is an image request.
-  const images = wantsImage ? [] : staged.map((s) => s.dataUrl);
+  // Rewrite mode takes prose and documents, not pictures.
+  const images = wantsImage || mode === 'rewrite' ? [] : staged.map((s) => s.dataUrl);
   const uploadIds = wantsImage ? [] : attached.map((f) => f.id);
   const sentNames = wantsImage ? [] : attached.map((f) => f.name);
   // An image or a document on its own is a legitimate council question; text
@@ -761,15 +953,20 @@ async function runChat(message, images = [], uploadIds = []) {
   // concern of the request itself.
   // Web access is a Council-mode affordance, like code mode and attachments.
   const useWeb = mode === 'chat' && Boolean(webCheckbox && webCheckbox.checked);
+  // Rewrite mode always screens server-side, so sending the flag there would
+  // be noise; in chat mode it is the user's toggle.
+  const useScreen = mode === 'chat' && Boolean(screenCheckbox && screenCheckbox.checked);
 
   const res = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       message,
+      ...(mode === 'rewrite' ? { mode: 'rewrite' } : {}),
       ...(mode === 'chat' && codeModeToggle?.checked
         ? { mode: 'code', ...(codeLanguageSelect.value ? { language: codeLanguageSelect.value } : {}) }
         : {}),
+      ...(useScreen ? { screen: true } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(uploadIds.length > 0 ? { uploadIds } : {}),
       ...(useWeb ? { web: true } : {}),
@@ -849,6 +1046,9 @@ async function runChat(message, images = [], uploadIds = []) {
     } else if (evt.type === 'workspace') {
       addProvenance(evt);
       thread.appendChild(splash); // keep the live splash at the bottom
+    } else if (evt.type === 'rewrite-source') {
+      addRewriteSource(evt);
+      thread.appendChild(splash); // keep the live splash at the bottom
     } else if (evt.type === 'result') {
       splash.remove();
       if (!evt.result.ok) {
@@ -867,6 +1067,10 @@ async function runChat(message, images = [], uploadIds = []) {
         addMessage(evt.result.winner.content, 'bot');
       }
       if (pendingSources) addSources(pendingSources);
+      // Rewrite mode's before/after supersedes the plain screening card — it
+      // contains the same "after" data plus the comparison.
+      if (evt.result.rewrite) addRewriteReport(evt.result.rewrite);
+      else if (evt.result.screening) addScreening(evt.result.screening);
       addRanking(evt.result);
     } else if (evt.type === 'error') {
       splash.querySelector('.txt').textContent = `Error: ${evt.message}`;
@@ -912,6 +1116,12 @@ fetch('/api/config').then((r) => r.json()).then((cfg) => {
   if (Array.isArray(cfg.allowedExtensions)) {
     limits.allowedExtensions = cfg.allowedExtensions;
     docFileInput.accept = cfg.allowedExtensions.map((e) => `.${e}`).join(',');
+  }
+  // Only offer screening if the server has it. setMode is still the single
+  // writer for the affordance — this only records that it exists.
+  if (screenToggle && cfg.screening?.enabled) {
+    screenToggle.dataset.enabled = '1';
+    setMode(mode);
   }
   // Only offer the toggle if the server will honour it. When no search
   // provider is reachable it still has a job: pasted links are read.

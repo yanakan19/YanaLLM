@@ -61,6 +61,8 @@
     <div class="modes" role="group" aria-label="Mode">
       <button type="button" id="mode-chat" class="mode active" data-mode="chat" aria-pressed="true">💬 Council</button>
       <button type="button" id="mode-image" class="mode" data-mode="image" aria-pressed="false">🎨 Image</button>
+      <button type="button" id="mode-rewrite" class="mode" data-mode="rewrite" aria-pressed="false"
+              title="Rewrite prose so it reads less like default LLM output, and show what changed.">✍️ Rewrite</button>
     </div>
 
     <div id="attachments" class="attachments" hidden></div>
@@ -78,6 +80,11 @@
           <option value="">Any language</option>
         </select>
         <span class="mode-note" title="This app writes code. It never runs it.">writes code — never runs it</span>
+        <label id="screen-toggle" class="mode-toggle" hidden
+               title="Check the winning answer against documented AI-writing tells, and rank the council's answers on it. A heuristic — never proof of who wrote something.">
+          <input id="screen" type="checkbox" />
+          <span>🔍 Screen writing</span>
+        </label>
         <label id="web-toggle" class="web-toggle" hidden title="Search the web and read the top results before the council answers. Pasting a link reads that page either way.">
           <input id="web" type="checkbox" />
           <span>🌐 Web</span>

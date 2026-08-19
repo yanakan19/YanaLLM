@@ -12,6 +12,7 @@
 
 import { CODE_LANGUAGES, normalizeLanguage } from './codeMode.js';
 import { extractCodeBlocks } from './codeBlocks.js';
+import { runDetection } from './aiDetection.js';
 
 export const CRITERIA = [
   {
@@ -307,12 +308,76 @@ export function buildCodeCriteria(language = null) {
 /** Code criteria with no specific language requested — handy for tests. */
 export const CODE_CRITERIA = buildCodeCriteria(null);
 
+// ---------------------------------------------------------------------------
+// Naturalness criterion (AI-writing screening)
+// ---------------------------------------------------------------------------
+//
+// This is the point of wiring a detector into a COUNCIL rather than bolting a
+// label onto the winner: with the toggle on, the scoring matrix gains a
+// naturalness criterion, so the council SELECTS the answer with the fewest
+// formulaic tells instead of merely reporting on whichever answer won for
+// other reasons. 28 candidates already exist; ranking them on this costs a
+// handful of regexes each.
+//
+// HONESTY NOTE, same spirit as the code-mode block above: `naturalness` is
+// server/aiDetection.js's human-writing confidence percentage, and that is a
+// HEURISTIC — regexes, sentence-length arithmetic and a compression ratio. It
+// says "this answer has fewer of the documented LLM tells than that one",
+// which is a reasonable thing to rank on. It does NOT say a person wrote it,
+// and it predicts nothing about what any third-party detector would report.
+// A formal or technical answer can score low simply for being formal.
+
+/**
+ * Weight the naturalness criterion takes. It is deliberately not dominant:
+ * an answer that reads beautifully and answers the wrong question is still a
+ * bad answer, so relevance must keep outranking it. At 0.2 it is the second-
+ * heaviest criterion in a chat run (behind relevance's rescaled 0.272) and
+ * enough to break ties between otherwise comparable answers.
+ */
+export const NATURALNESS_WEIGHT = 0.2;
+
+/** Human-writing confidence for one answer, 0-100. Synchronous and pure. */
+function naturalnessScore(content) {
+  return runDetection(content).humanConfidencePct;
+}
+
+/**
+ * Adds the naturalness criterion to any base criteria set, rescaling the base
+ * weights by (1 - NATURALNESS_WEIGHT) so the total still sums to 1 and the
+ * base criteria keep their relative proportions exactly.
+ *
+ * Returns a NEW array; the base set is never mutated.
+ */
+export function withNaturalness(baseCriteria) {
+  const scale = 1 - NATURALNESS_WEIGHT;
+  return [
+    ...baseCriteria.map((c) => ({ ...c, weight: c.weight * scale })),
+    {
+      key: 'naturalness',
+      weight: NATURALNESS_WEIGHT,
+      describe:
+        'Reads like a person wrote it rather than default LLM prose — few documented formulaic tells (heuristic; not proof of authorship)',
+      score: ({ content }) => naturalnessScore(content),
+    },
+  ];
+}
+
 /**
  * Pick the criteria set for a run. Anything other than mode === 'code' gets
  * the untouched default text criteria.
+ *
+ * `naturalness: true` (the screening toggle, and always on in rewrite mode)
+ * layers the naturalness criterion on top of whichever base set applies. It is
+ * a SEPARATE option rather than a mode, because screening is orthogonal: a
+ * code-mode run can be screened too, and screening on its own must not change
+ * how the answer is asked for.
+ *
+ * The default path still returns the module-level CRITERIA **by reference**,
+ * so a request that does not opt in is byte-for-byte the run it always was.
  */
-export function criteriaFor({ mode, language } = {}) {
-  return mode === 'code' ? buildCodeCriteria(language) : CRITERIA;
+export function criteriaFor({ mode, language, naturalness } = {}) {
+  const base = mode === 'code' ? buildCodeCriteria(language) : CRITERIA;
+  return naturalness === true ? withNaturalness(base) : base;
 }
 
 /**
