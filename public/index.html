@@ -3,19 +3,48 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
 <title>YanaFreeLLM Council</title>
-<link rel="stylesheet" href="style.css" />
+<!-- Theme must be settled BEFORE first paint, or the page flashes the wrong
+     one. This is the only inline script on the page and it does exactly one
+     thing: stamp data-theme on <html>. settings.js owns everything after. -->
+<script>
+  (function () {
+    try {
+      var stored = localStorage.getItem('yana.theme'); // 'dark' | 'light' | 'system' | null
+      var choice = stored === 'dark' || stored === 'light' ? stored : null;
+      if (!choice) {
+        choice = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+          ? 'light'
+          : 'dark';
+      }
+      document.documentElement.setAttribute('data-theme', choice);
+    } catch (e) {
+      document.documentElement.setAttribute('data-theme', 'dark');
+    }
+  })();
+</script>
+<!-- Prism's vendored theme first, so style.css can retheme its tokens from the
+     same custom properties the rest of the app uses. Order matters. -->
 <link rel="stylesheet" href="vendor/prism/prism-theme.css" />
 <!-- KaTeX is served from this app's own /vendor mount (see server/index.js),
      not a CDN: no third-party origin, and it works on a locked-down network. -->
 <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+<link rel="stylesheet" href="style.css" />
 <script defer src="/vendor/katex/katex.min.js"></script>
 </head>
 <body>
   <div class="app">
     <header class="app-header">
-      <div class="brand">🤖 LLM Council</div>
-      <div class="subtitle">Ask anything — up to 28 free models answer, and the best one wins.</div>
+      <div class="app-header-text">
+        <div class="brand">🤖 LLM Council</div>
+        <div class="subtitle">Ask anything — up to 28 free models answer, and the best one wins.</div>
+      </div>
+      <!-- NOT inside #ws-panel (workspaces.js disables every input/button in
+           there while it works) and NOT inside #composer (app.js grabs the
+           first button[type=submit] in there as the send button). -->
+      <button type="button" id="settings-open" class="icon-button" aria-haspopup="dialog"
+              title="Settings" aria-label="Settings">⚙</button>
     </header>
 
     <!-- feat/workspace: collapsed by default, so the plain chat experience is
@@ -125,10 +154,43 @@
 
   <div id="drop-overlay" class="drop-overlay" hidden><span>Drop files to attach</span></div>
 
+  <!-- Settings. A native <dialog> so Escape-to-dismiss and the focus trap come
+       from the platform rather than from hand-rolled key handling. Built to
+       grow: add another <section class="settings-section"> and nothing else
+       has to change. -->
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+    <form method="dialog" class="settings-form">
+      <header class="settings-head">
+        <h2 id="settings-title">Settings</h2>
+        <button type="submit" id="settings-close" class="icon-button" aria-label="Close settings" title="Close">✕</button>
+      </header>
+
+      <section class="settings-section">
+        <h3 class="settings-legend" id="settings-theme-label">Appearance</h3>
+        <div class="settings-row" role="radiogroup" aria-labelledby="settings-theme-label">
+          <label class="theme-option">
+            <input type="radio" name="theme-choice" value="system" />
+            <span>System</span>
+          </label>
+          <label class="theme-option">
+            <input type="radio" name="theme-choice" value="dark" />
+            <span>Dark</span>
+          </label>
+          <label class="theme-option">
+            <input type="radio" name="theme-choice" value="light" />
+            <span>Light</span>
+          </label>
+        </div>
+        <p class="settings-note">Stored in this browser only. “System” follows your OS setting.</p>
+      </section>
+    </form>
+  </dialog>
+
   <!-- Prism is vendored locally (see scripts/vendor-prism.mjs), not pulled
        from a CDN — the deploy may sit behind an egress policy. -->
   <script>window.Prism = window.Prism || {}; window.Prism.manual = true;</script>
   <script src="vendor/prism/prism.js"></script>
+  <script src="settings.js"></script>
   <script src="codeview.js"></script>
   <script src="workspaces.js"></script>
 
