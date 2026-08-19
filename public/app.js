@@ -148,6 +148,10 @@ function activeSubMode(next = mode) {
   return null;
 }
 
+// The user's own screening choice, remembered while a mode forces the toggle
+// on, so leaving that mode restores it rather than leaking the forced value.
+let userWantsScreen = null;
+
 const show = (el, visible) => { if (el) el.hidden = !visible; };
 const enable = (el, on) => { if (el) el.disabled = !on; };
 
@@ -169,10 +173,11 @@ function setMode(next) {
     b.setAttribute('aria-pressed', String(on));
   }
 
-  // Enforce the sub-mode exclusion BEFORE reading it back, so the checkboxes
-  // on screen match what would be sent.
-  if (!cfg.code && codeModeToggle) codeModeToggle.checked = false;
-  if (!cfg.notes && notesModeToggle) notesModeToggle.checked = false;
+  // Enforce the code/notes exclusion BEFORE reading it back, so the checkboxes
+  // on screen match what would be sent. Deliberately NOT unticked when a mode
+  // does not offer them: the boxes are hidden there anyway, and unticking
+  // would silently lose the user's choice when they switch back to chat.
+  // activeSubMode() gates on cfg, so a hidden tick can never reach the wire.
   if (codeModeToggle?.checked && notesModeToggle) notesModeToggle.checked = false;
   const sub = activeSubMode(next);
 
@@ -202,7 +207,17 @@ function setMode(next) {
     const forced = cfg.screen === 'forced';
     if (screenCheckbox) {
       screenCheckbox.disabled = forced;
-      if (forced) screenCheckbox.checked = true;
+      // Rewrite always screens server-side, so the box is shown ticked and
+      // disabled rather than looking like an ignored choice. The user's own
+      // chat-mode choice is stashed and restored on the way out, so passing
+      // through rewrite mode does not silently switch screening on for chat.
+      if (forced) {
+        if (userWantsScreen === null) userWantsScreen = screenCheckbox.checked;
+        screenCheckbox.checked = true;
+      } else if (userWantsScreen !== null) {
+        screenCheckbox.checked = userWantsScreen;
+        userWantsScreen = null;
+      }
     }
   } else {
     show(screenToggle, false);
@@ -226,6 +241,12 @@ codeModeToggle?.addEventListener('change', () => setMode(mode));
 notesModeToggle?.addEventListener('change', () => {
   if (notesModeToggle.checked && codeModeToggle) codeModeToggle.checked = false;
   setMode(mode);
+});
+
+// A tick the user makes themselves is their real preference, so it replaces
+// any value stashed while a mode was forcing the toggle.
+screenCheckbox?.addEventListener('change', () => {
+  if (!screenCheckbox.disabled) userWantsScreen = null;
 });
 
 for (const b of modeButtons) {
